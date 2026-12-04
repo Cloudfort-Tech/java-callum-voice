@@ -43,6 +43,13 @@ final class VoiceChannelV2 {
 
         /** The room's negotiated codec ("opus" or "pcm16") is now pinned. */
         void onCodecConfigured(String roomCodec);
+
+        /**
+         * The data plane failed in a mode where it is mandatory
+         * ({@link TransportMode#UDP}): the session is not silently degraded, the
+         * app is told as an error and the microphone stays quiet.
+         */
+        void onTransportFailed(String reason);
     }
 
     /** Minimum spacing between RTT reports sent back on the control channel. */
@@ -59,6 +66,15 @@ final class VoiceChannelV2 {
     private OpusCodec.Encoder encoder;
     private UdpDataChannel udp;
     private volatile boolean udpBinding;
+    /**
+     * The transport mode this room is running under, snapshotted on join. Changing
+     * {@link VoiceConfig#transportMode} mid-room must not yank the plane out from
+     * under live audio, so the data plane reads this and the new value takes effect
+     * on the next join.
+     */
+    private volatile TransportMode sessionMode = TransportMode.AUTO;
+    /** UDP is mandatory and refused the WebSocket carry: report that once, not per frame. */
+    private volatile boolean udpCarryRefusedReported;
     private long sendSeq;
     private String room = "";
     private String roomCodec = CallumProtocol.CODEC_OPUS;
@@ -157,6 +173,25 @@ final class VoiceChannelV2 {
 
     void setRoom(String roomId) {
         room = roomId == null ? "" : roomId;
+        // Snapshot the switch for this room: a mid-room setTransportMode() applies
+        // on the next join instead of dropping audio in a live session.
+        sessionMode = config.transportMode;
+        udpCarryRefusedReported = false;
+    }
+
+    /** The mode this room is actually running under (see {@link #setRoom}). */
+    TransportMode sessionMode() {
+        return sessionMode == null ? TransportMode.AUTO : sessionMode;
+    }
+
+    /** True when a UDP socket may be opened for this room. */
+    boolean isUdpAllowed() {
+        return VoiceConfig.allowsUdp(sessionMode(), config.enableUdp);
+    }
+
+    /** True when this room refuses to carry audio over the WebSocket. */
+    boolean isUdpRequired() {
+        return VoiceConfig.requiresUdp(sessionMode(), config.enableUdp);
     }
 
     /**
@@ -265,9 +300,28 @@ final class VoiceChannelV2 {
     }
 
     private void bindUdp() {
-        if (!config.useProtocolV2 || !config.enableUdp) return;
-        if (udpToken == null || udpToken.isEmpty() || udpHost == null || udpHost.isEmpty() || udpPort == 0) return;
-        if (room.isEmpty() || config.peerId == null || config.peerId.isEmpty()) return;
+        if (!config.useProtocolV2) return;
+        // Mode gate, first pass: WEBSOCKET never reaches the socket constructor.
+        if (!isUdpAllowed()) return;
+        if (udpToken == null || udpToken.isEmpty()) return;
+        if (config.peerId == null || config.peerId.isEmpty()) return;
+
+        // The endpoint is the override when one is set, otherwise what the relay
+        // advertised. Measured 2026-12-04: the control plane answers behind
+        // callem.cloudfort.ir (reverse proxy) while UDP only answers on the raw
+        // public IP 194.62.43.188:1111, so the advertised pair is not always the
+        // reachable one and a client must be able to pin it.
+        final String targetHost = config.resolveUdpHost(udpHost);
+        final int targetPort = config.resolveUdpPort(udpPort);
+        if (targetHost.isEmpty() || targetPort <= 0) {
+            if (isUdpRequired()) {
+                listener.onTransportFailed("udp required but the relay issued no usable endpoint"
+                    + " (host='" + targetHost + "' port=" + targetPort
+                    + "); set VoiceConfig.udpHostOverride/udpPortOverride");
+            }
+            return;
+        }
+        if (room.isEmpty()) return;
 
         // A renewed token (the relay pushes one before the old one expires) only has to be
         // stored: tearing down a socket that already authenticated would drop audio for a
@@ -278,9 +332,19 @@ final class VoiceChannelV2 {
 
         final UdpDataChannel channel;
         try {
-            channel = new UdpDataChannel();
+            channel = UdpDataChannel.openIfAllowed(sessionMode(), config.enableUdp);
         } catch (SocketException e) {
-            listener.onDegraded("udp socket unavailable: " + e.getMessage());
+            if (isUdpRequired()) {
+                listener.onTransportFailed("udp required but no socket could be created: " + e.getMessage());
+            } else {
+                listener.onDegraded("udp socket unavailable: " + e.getMessage());
+            }
+            udpBinding = false;
+            return;
+        }
+        if (channel == null) {
+            // The mode forbids a UDP socket: nothing was bound, nothing is retried.
+            udpBinding = false;
             return;
         }
 
@@ -308,7 +372,14 @@ final class VoiceChannelV2 {
 
             @Override
             public void onFailed(String reason) {
-                listener.onDegraded("udp: " + reason);
+                // AUTO degrades to the WebSocket and says so; UDP is mandatory, so
+                // the same failure is raised as an error instead of a quiet fallback.
+                if (isUdpRequired()) {
+                    listener.onTransportFailed("udp required and unavailable: " + reason
+                        + " (audio is not carried over the WebSocket in TransportMode.UDP)");
+                } else {
+                    listener.onDegraded("udp: " + reason);
+                }
             }
         });
 
@@ -316,7 +387,7 @@ final class VoiceChannelV2 {
             @Override
             public void run() {
                 try {
-                    boolean ok = channel.bind(udpHost, udpPort, udpToken, room, config.peerId,
+                    boolean ok = channel.bind(targetHost, targetPort, udpToken, room, config.peerId,
                         codecName(), config.opusFrameMilliseconds, config.enableSpatialAudio,
                         Math.max(1, config.udpHandshakeTimeoutSeconds) * 1000L);
                     if (ok) {
@@ -470,6 +541,17 @@ final class VoiceChannelV2 {
         UdpDataChannel channel = udp;
         if (channel != null && channel.isBound()) {
             channel.sendAudio(seq, frame, offset, count);
+            return;
+        }
+
+        // TransportMode.UDP means the data plane is required: an unbound plane is an
+        // outage, not a licence to push audio through TCP. Report once per room.
+        if (!VoiceConfig.carriesAudioOverWebSocket(sessionMode(), config.enableUdp)) {
+            if (!udpCarryRefusedReported) {
+                udpCarryRefusedReported = true;
+                listener.onTransportFailed("udp required but not bound: microphone frames are dropped"
+                    + " instead of being carried over the WebSocket");
+            }
             return;
         }
 

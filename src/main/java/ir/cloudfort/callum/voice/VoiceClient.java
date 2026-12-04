@@ -86,8 +86,36 @@ public class VoiceClient {
         this(defaultConfig(apiKey), new AudioEngine());
     }
 
+    /**
+     * The documented one-argument form plus the transport switch, for apps that
+     * asked for "a different object construction" instead of hunting a setter:
+     *
+     * <pre>{@code
+     * // TCP/WebSocket data plane only, never a UDP socket
+     * VoiceClient client = new VoiceClient("vc_live_YOUR_API_KEY", TransportMode.WEBSOCKET);
+     *
+     * // UDP required: no WebSocket audio carry, failure is an error
+     * VoiceClient strict = new VoiceClient("vc_live_YOUR_API_KEY", TransportMode.UDP);
+     * }</pre>
+     *
+     * Everything else is the default config (hosted relay, v2, generated peer id).
+     * See {@link #setTransportMode} for when the choice takes effect.
+     */
+    public VoiceClient(@NonNull String apiKey, @NonNull TransportMode mode) {
+        this(defaultConfig(apiKey, mode), new AudioEngine());
+    }
+
     /** Configuration behind the one-argument constructor. */
     public static VoiceConfig defaultConfig(String apiKey) {
+        return defaultConfig(apiKey, TransportMode.AUTO);
+    }
+
+    /**
+     * Defaults with the transport mode pinned. {@link TransportMode#AUTO} (the SDK
+     * default) binds UDP when the relay issues a token and silently keeps the
+     * WebSocket plane otherwise.
+     */
+    public static VoiceConfig defaultConfig(String apiKey, TransportMode mode) {
         if (apiKey == null || apiKey.trim().isEmpty()) {
             throw new IllegalArgumentException("Callum API key is required (vc_live_...).");
         }
@@ -95,6 +123,7 @@ public class VoiceClient {
         config.server = DEFAULT_SERVER;
         config.apiKey = apiKey.trim();
         config.peerId = "android-" + UUID.randomUUID().toString().replace("-", "");
+        config.transportMode = mode == null ? TransportMode.AUTO : mode;
         return config;
     }
 
@@ -146,6 +175,15 @@ public class VoiceClient {
             @Override
             public void onCodecConfigured(String codec) {
                 reportCodec(codec);
+            }
+
+            @Override
+            public void onTransportFailed(String reason) {
+                // TransportMode.UDP: required plane, so this is an error and not a
+                // degradation note. Apps must not have to poll getTransport() to
+                // notice that UDP never came up.
+                degradedReason = reason;
+                raiseError(new Exception(reason));
             }
         });
 
@@ -448,6 +486,75 @@ public class VoiceClient {
     /** True when voice travels over UDP rather than the control connection. */
     public boolean isUsingUdp() {
         return channel != null && channel.hasUdp();
+    }
+
+    // ── transport selection ──────────────────────────────────────────
+    //
+    // One switch for the audio data plane, mirrored by every Callum SDK. These
+    // write the config the next join reads; they never touch a live socket, so
+    // calling them mid-call cannot drop a frame. Rejoin (or reconnect) to apply.
+
+    /** The configured mode, i.e. what the next join will run under. */
+    @NonNull
+    public TransportMode getTransportMode() {
+        return config.transportMode == null ? TransportMode.AUTO : config.transportMode;
+    }
+
+    /**
+     * Pick the data-plane transport: {@link TransportMode#AUTO} (default) binds UDP
+     * on a token and silently stays on the WebSocket otherwise,
+     * {@link TransportMode#WEBSOCKET} never opens a UDP socket,
+     * {@link TransportMode#UDP} requires UDP and reports a failure loudly instead
+     * of degrading.
+     *
+     * <p>Applies on the next {@link #joinRoom(String)}; a live session keeps the
+     * mode it joined with, so this never tears anything down by itself.
+     */
+    public void setTransportMode(@NonNull TransportMode mode) {
+        if (mode == null) throw new IllegalArgumentException("TransportMode is required (use AUTO for the default).");
+        config.transportMode = mode;
+    }
+
+    /** The pinned UDP host, or the empty string when the relay advertisement is used. */
+    public String getUdpHostOverride() {
+        return config.udpHostOverride;
+    }
+
+    /** The pinned UDP port, or 0 when the relay advertisement is used. */
+    public int getUdpPortOverride() {
+        return config.udpPortOverride;
+    }
+
+    /**
+     * Pin the UDP endpoint independently of what the relay advertises; empty host or
+     * a non-positive port leaves that half of the advertisement alone.
+     *
+     * <p>This exists because the deployment splits in two: measured 2026-12-04, the
+     * control plane answers behind {@code callem.cloudfort.ir} (a domain in front of
+     * a reverse proxy) while UDP only answers on the raw public IP
+     * {@code 194.62.43.188:1111} — a reverse proxy carries no UDP, so a client that
+     * trusts the advertised name alone never reaches the data plane.
+     *
+     * <p>Applies on the next bind, i.e. the next {@link #joinRoom(String)}.
+     */
+    public void setUdpEndpointOverride(String host, int port) {
+        config.udpHostOverride = host == null ? "" : host.trim();
+        config.udpPortOverride = port > 0 ? port : 0;
+    }
+
+    /** Back to the relay's own advertisement for both host and port. */
+    public void clearUdpEndpointOverride() {
+        config.udpHostOverride = "";
+        config.udpPortOverride = 0;
+    }
+
+    /**
+     * True when UDP is mandatory for the next join. In that state
+     * {@link #getTransport()} can still read {@code "websocket"} — the control plane
+     * is always WebSocket — while audio frames are dropped rather than carried.
+     */
+    public boolean isUdpRequired() {
+        return VoiceConfig.requiresUdp(getTransportMode(), config.enableUdp);
     }
 
     /** {@code "opus"} once the room codec is negotiated, otherwise {@code "pcm16"}. */

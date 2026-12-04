@@ -14,6 +14,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import ir.cloudfort.callum.voice.TransportMode;
+import ir.cloudfort.callum.voice.VoiceConfig;
 import ir.cloudfort.callum.voice.wire.CallumPacket;
 import ir.cloudfort.callum.voice.wire.CallumProtocol;
 
@@ -22,6 +24,10 @@ import ir.cloudfort.callum.voice.wire.CallumProtocol;
  * channel authenticates these datagrams, so voice travels without WebSocket
  * framing or TCP head-of-line blocking while still being billed and gated by
  * the account's plan. Mirrors Callum.Voice.Transport.UdpDataChannel.
+ *
+ * <p>Sessions reach this class through {@link #openIfAllowed}, which is the
+ * transport-mode gate: in {@link TransportMode#WEBSOCKET} no datagram socket is
+ * allocated at all, token or no token.
  */
 public final class UdpDataChannel implements AutoCloseable {
     /**
@@ -72,6 +78,27 @@ public final class UdpDataChannel implements AutoCloseable {
         socket.setReceiveBufferSize(256 * 1024);
     }
 
+    /**
+     * The mode gate at the socket boundary: a UDP socket is simply never created
+     * when the transport mode forbids it, so "WebSocket only" cannot be defeated by
+     * a relay that keeps issuing tokens. Returns null when the plane is not allowed
+     * (and therefore allocated nothing); throws only when the OS refused a socket
+     * that was allowed.
+     *
+     * @param mode      the session's transport mode
+     * @param enableUdp the legacy kill switch; false forces {@link TransportMode#WEBSOCKET}
+     */
+    public static UdpDataChannel openIfAllowed(TransportMode mode, boolean enableUdp)
+        throws java.net.SocketException {
+        if (!VoiceConfig.allowsUdp(mode, enableUdp)) return null;
+        return new UdpDataChannel();
+    }
+
+    /** Whether {@code mode} would let this class bind a socket at all. */
+    public static boolean isAllowedBy(TransportMode mode, boolean enableUdp) {
+        return VoiceConfig.allowsUdp(mode, enableUdp);
+    }
+
     public void setListener(Listener listener) {
         this.listener = listener;
     }
@@ -95,6 +122,15 @@ public final class UdpDataChannel implements AutoCloseable {
         this.token = token == null ? "" : token;
         this.room = room == null ? "" : room;
         this.peer = peerId == null ? "" : peerId;
+
+        // An unresolved endpoint is a configuration fault, not something to swallow:
+        // the caller set VoiceConfig.udpHostOverride/udpPortOverride (or the relay
+        // advertised a token) and must hear that the pair is unusable.
+        if (hostName == null || hostName.trim().isEmpty() || port <= 0 || port > 65535) {
+            fail("udp endpoint unresolved: host='" + hostName + "' port=" + port
+                + " (relay advertisement plus udpHostOverride/udpPortOverride)");
+            return false;
+        }
 
         try {
             this.host = resolveIPv4(hostName);

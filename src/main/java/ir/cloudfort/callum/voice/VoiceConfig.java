@@ -40,6 +40,32 @@ public class VoiceConfig {
     /** Speak protocol v2 (Opus, spatial, UDP data plane). Default true. */
     public boolean useProtocolV2 = true;
 
+    /**
+     * Which transport carries audio frames. {@link TransportMode#AUTO} (default)
+     * keeps the historic behaviour: bind UDP when the relay issues a token,
+     * otherwise stay on the WebSocket.
+     *
+     * <p>This is the one switch the SDKs were asked for. {@link #enableUdp} stays
+     * meaningful on top of it: {@code enableUdp == false} forces WEBSOCKET
+     * behaviour whatever the mode says (see {@link #effectiveMode}).
+     */
+    public TransportMode transportMode = TransportMode.AUTO;
+
+    /**
+     * Pin the UDP data-plane host, ignoring what the relay advertises. Empty (the
+     * default) uses the advertised host.
+     *
+     * <p>Why this has to exist independently of the token: measured 2026-12-04,
+     * the control plane is served through a domain and a reverse proxy
+     * ({@code callem.cloudfort.ir}), while UDP only answers on the raw public IP
+     * ({@code 194.62.43.188:1111}) — a reverse proxy cannot carry UDP. A client
+     * on such a deployment must be able to name the UDP endpoint itself.
+     */
+    public String udpHostOverride = "";
+
+    /** Port pin for the UDP data plane. 0 (the default) uses the advertised port. */
+    public int udpPortOverride = 0;
+
     /** Prefer the authenticated UDP data plane over the control socket (default true). */
     public boolean enableUdp = true;
 
@@ -84,4 +110,78 @@ public class VoiceConfig {
 
     /** Fully attenuated beyond this distance (default 60). */
     public float spatialMaxDistance = 60f;
+
+    // ── transport policy ─────────────────────────────────────────────
+    //
+    // The four predicates below are the whole switch: VoiceChannelV2 and
+    // UdpDataChannel ask them instead of re-deriving the rules, so the mode cannot
+    // be honoured on one path and forgotten on another. They are static and free
+    // of Android types on purpose — the unit tests drive them directly.
+
+    /**
+     * Resolve a raw mode against the legacy {@code enableUdp} kill switch. A false
+     * {@code enableUdp} means "no UDP socket under any circumstances", so it folds
+     * every mode down to {@link TransportMode#WEBSOCKET} rather than contradicting
+     * it. A null mode is {@link TransportMode#AUTO}.
+     */
+    public static TransportMode effectiveMode(TransportMode mode, boolean enableUdp) {
+        TransportMode requested = mode == null ? TransportMode.AUTO : mode;
+        return enableUdp ? requested : TransportMode.WEBSOCKET;
+    }
+
+    /** Whether a UDP socket may be opened at all (AUTO or UDP). */
+    public static boolean allowsUdp(TransportMode mode, boolean enableUdp) {
+        return effectiveMode(mode, enableUdp) != TransportMode.WEBSOCKET;
+    }
+
+    /** Whether UDP is mandatory, i.e. audio must not fall back to the WebSocket. */
+    public static boolean requiresUdp(TransportMode mode, boolean enableUdp) {
+        return effectiveMode(mode, enableUdp) == TransportMode.UDP;
+    }
+
+    /** Whether an audio frame may be handed to the WebSocket data path. */
+    public static boolean carriesAudioOverWebSocket(TransportMode mode, boolean enableUdp) {
+        return effectiveMode(mode, enableUdp) != TransportMode.UDP;
+    }
+
+    /** The UDP host to bind: an override always beats what the relay advertises. */
+    public static String resolveUdpHost(String advertisedHost, String hostOverride) {
+        if (hostOverride != null && !hostOverride.trim().isEmpty()) return hostOverride.trim();
+        return advertisedHost == null ? "" : advertisedHost;
+    }
+
+    /** The UDP port to bind: a non-zero override beats what the relay advertises. */
+    public static int resolveUdpPort(int advertisedPort, int portOverride) {
+        return portOverride > 0 ? portOverride : advertisedPort;
+    }
+
+    /** {@link #effectiveMode} for this configuration. */
+    public TransportMode effectiveMode() {
+        return effectiveMode(transportMode, enableUdp);
+    }
+
+    /** {@link #allowsUdp} for this configuration. */
+    public boolean allowsUdp() {
+        return allowsUdp(transportMode, enableUdp);
+    }
+
+    /** {@link #requiresUdp} for this configuration. */
+    public boolean requiresUdp() {
+        return requiresUdp(transportMode, enableUdp);
+    }
+
+    /** {@link #carriesAudioOverWebSocket} for this configuration. */
+    public boolean carriesAudioOverWebSocket() {
+        return carriesAudioOverWebSocket(transportMode, enableUdp);
+    }
+
+    /** {@link #resolveUdpHost} for this configuration. */
+    public String resolveUdpHost(String advertisedHost) {
+        return resolveUdpHost(advertisedHost, udpHostOverride);
+    }
+
+    /** {@link #resolveUdpPort} for this configuration. */
+    public int resolveUdpPort(int advertisedPort) {
+        return resolveUdpPort(advertisedPort, udpPortOverride);
+    }
 }

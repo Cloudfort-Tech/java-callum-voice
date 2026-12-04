@@ -133,6 +133,50 @@ types: 01 handshake  02 audio  03 spatial  04 ping   05 pong   06 bye   07 ack  
 `CallumProtocolTest` asserts the exact bytes against the vectors the Go test suite and the
 web SDK assert, so the five implementations cannot silently drift apart.
 
+### Transport selection (UDP / WebSocket)
+
+One switch decides what carries audio: `TransportMode`, spelled identically in every Callum
+SDK (Unreal `ECallumTransportMode`, .NET/Unity, Swift/Flutter/web). Pick it at construction,
+through the config, or at runtime — all three end up in the same place.
+
+```java
+// 1. different object construction — the docs one-liner plus the mode
+VoiceClient udpOnly = new VoiceClient("vc_live_YOUR_API_KEY", TransportMode.UDP);
+
+// 2. configuration object
+VoiceConfig config = VoiceClient.defaultConfig("vc_live_YOUR_API_KEY");
+config.transportMode = TransportMode.WEBSOCKET;
+
+// 3. runtime accessor (applies on the next joinRoom, never tears down a live session)
+client.setTransportMode(TransportMode.AUTO);
+client.setUdpEndpointOverride("194.62.43.188", 1111);
+```
+
+| Mode | UDP socket | Audio on the WebSocket | UDP failure |
+|------|-----------|------------------------|-------------|
+| `AUTO` (default) | opened when the relay issues a `udp_token` | only while UDP is down (today's behaviour) | silent, reported as `onTransportDegraded` |
+| `WEBSOCKET` | **never** opened, even on a token | always, byte-identical v2 frames | not applicable |
+| `UDP` | required | **never** — frames are dropped, not carried | raised as `onError`, the room is not quietly downgraded |
+
+`enableUdp = false` still means what it always meant: no UDP under any mode
+(`VoiceConfig.effectiveMode` folds every mode down to `WEBSOCKET`), so the two switches can
+never contradict each other.
+
+**Why the endpoint overrides exist (measured 2026-12-04).** The control plane is served
+behind the proxied domain, and the domain does not point at the machine that answers UDP:
+`callem.cloudfort.ir` resolves to `185.143.234.64` and `185.143.233.64`, and a v2 handshake
+datagram to either on port 1111 got **no answer within 3000 ms**. The same handshake to
+`194.62.43.188:1111` answered in **35 ms** with a v2 frame
+(`type=0x08`, `{"error":"handshake requires proto=2, token, room and peer"}` — a reverse
+proxy carries no UDP). A client that trusts the advertised name alone therefore never
+reaches the data plane, so `udpHostOverride` / `udpPortOverride` let it pin the endpoint
+independently of the relay advertisement; the override wins in both directions.
+
+`VoiceTransportModeTest` asserts all four behaviours against an in-process fake relay
+(13 cases): WebSocket mode sends zero datagrams, UDP mode emits zero control-plane audio
+frames and reports the refusal, AUTO still binds on a token and still falls back audibly,
+and an override beats the advertisement both ways.
+
 ### Codec
 
 `useOpus` (default on) transmits **Opus** with in-band forward error correction, DTX and a
@@ -579,6 +623,12 @@ public class VoiceActivity extends AppCompatActivity {
 | `gainsFor(x, y, z, sourceGain)` | `SpatialField.SpatialGains` | Left/right gains the field computes for a position |
 | `setNoiseGateEnabled(enabled)` | `void` | Bypass or restore the microphone gate at runtime |
 | `measureLatency()` | `void` | Send a v2 ping now; the answer arrives as `onLatencyMeasured` |
+| `VoiceClient(apiKey, mode)` | constructor | The one-liner plus the transport mode — no config object needed |
+| `setTransportMode(mode)` | `void` | UDP / WebSocket / AUTO for the audio plane; applies on the next join |
+| `getTransportMode()` | `TransportMode` | The mode the next join will use |
+| `setUdpEndpointOverride(host, port)` | `void` | Pin the UDP endpoint instead of trusting the relay advertisement |
+| `clearUdpEndpointOverride()` | `void` | Go back to the advertised host and port |
+| `isUdpRequired()` | `boolean` | Whether audio is forbidden from the WebSocket plane |
 | `getStats()` | `VoiceStats` | Transport, codec, latency, loss, bitrate and effect snapshot |
 | `dispose()` | `void` | Release resources |
 
@@ -619,7 +669,10 @@ public class VoiceActivity extends AppCompatActivity {
 | `noiseSuppression` | `boolean` | `true` | Request the platform noise suppressor |
 | `autoGainControl` | `boolean` | `true` | Request the platform AGC |
 | `useProtocolV2` | `boolean` | `true` | Speak protocol v2 (falls back to v1 when the server refuses) |
-| `enableUdp` | `boolean` | `true` | Prefer the authenticated UDP data plane over the control socket |
+| `transportMode` | `TransportMode` | `AUTO` | Which transport carries audio: `AUTO`, `WEBSOCKET`, `UDP` (see [Transport selection](#transport-selection-udp--websocket)) |
+| `udpHostOverride` | `String` | `""` | Pin the UDP data-plane host; empty = the host the relay advertises |
+| `udpPortOverride` | `int` | `0` | Pin the UDP data-plane port; 0 = the advertised port |
+| `enableUdp` | `boolean` | `true` | Legacy kill switch: `false` forces `WEBSOCKET` whatever `transportMode` says |
 | `udpHandshakeTimeoutSeconds` | `int` | `5` | How long to wait for the UDP ack before using the WebSocket carrier |
 | `useOpus` | `boolean` | `true` | Transmit Opus when the room pins it; `false` keeps PCM inside v2 framing |
 | `opusFrameMilliseconds` | `int` | `20` | Frame size — one of 2.5/5/10/20/40/60 ms |

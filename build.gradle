@@ -38,6 +38,10 @@ dependencies {
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'androidx.annotation:annotation:1.8.2'
     implementation 'androidx.core:core:1.13.1'
+    // Pure Java libopus port: gives Opus, in-band FEC, DTX and packet-loss
+    // concealment on every API level instead of only Android 10+.
+    implementation 'io.github.jaredmdobson:concentus:1.0.2'
+    testImplementation 'junit:junit:4.13.2'
 }
 
 afterEvaluate {

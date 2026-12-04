@@ -1,7 +1,9 @@
 # Callum.Voice Android SDK — Real-Time Voice Chat Library
 
 A **Java library** for Android real-time voice communication over a Go server (`phonil-opus`).  
-All **microphone capture**, **audio playback**, **WebSocket connection**, **multi-peer audio mixing**, **speaking detection**, and **room management** logic is implemented in this library.
+All **microphone capture**, **audio playback**, **Opus encoding with in-band FEC**, **UDP data plane**, **WebSocket control channel**, **multi-peer spatial mixing**, **noise gating**, **latency measurement**, and **room management** logic is implemented in this library.
+
+The SDK speaks **protocol v2** (Opus or PCM inside a common framing, carried over authenticated UDP or over the WebSocket) and falls back to the legacy v1 PCM protocol only when the server does not answer the v2 handshake. See [Communication Protocol](#communication-protocol).
 
 ---
 
@@ -52,9 +54,19 @@ All **microphone capture**, **audio playback**, **WebSocket connection**, **mult
 
 | Layer | Responsibility |
 |-------|---------------|
-| **VoiceClient** | Network logic (WebSocket), room management, peer tracking, speaking detection, auto-reconnect |
-| **AudioEngine** | Android-specific audio capture (AudioRecord) and playback (AudioTrack), multi-peer mixing, jitter buffer |
+| **VoiceClient** | Room management, peer tracking, speaking detection, auto-reconnect, v2 negotiation with v1 fallback |
+| **VoiceChannelV2** | The v2 session: handshake/ack, authenticated UDP data plane, Opus encode, per-peer decode, loss and concealment counters, RTT ping/pong, spatial exchange |
+| **wire/CallumProtocol** | The byte layout shared byte-for-byte with the Go relay, web, .NET, Unity and the other native SDKs |
+| **codec/OpusCodec** | Concentus encoder with in-band FEC, DTX and loss-percentage; per-peer decoder with FEC-first gap filling |
+| **audio/NoiseGate** | Adaptive noise floor + hangover gate on the microphone path |
+| **audio/SpatialField** | Per-peer distance attenuation and stereo gains |
+| **AudioEngine** | Android capture (AudioRecord) and playback (AudioTrack), stereo mixing, ring buffers, `audiofx` platform effects |
 | **VoiceForegroundService** | Android foreground service to keep voice call alive in background |
+
+The diagram above shows the v1 control path; when v2 comes up, audio and spatial traffic
+leaves through `VoiceChannelV2` instead: an authenticated UDP datagram socket carries the
+framed packets, and the WebSocket stays open as the control channel and as a byte-identical
+fallback carrier for the same framing.
 
 ---
 
@@ -62,48 +74,84 @@ All **microphone capture**, **audio playback**, **WebSocket connection**, **mult
 
 ```
 callum-voice/
-├── build.gradle                          # Android library build config
+├── build.gradle                          # Android library build config (Concentus + OkHttp)
 ├── src/main/
 │   ├── AndroidManifest.xml               # Permissions and service declaration
 │   └── java/ir/cloudfort/callum/voice/
-│       ├── VoiceClient.java              # Core logic: WebSocket, room, mixing, speaking detection
-│       ├── VoiceConfig.java              # Connection settings (server, API key, sample rate)
+│       ├── VoiceClient.java              # Room, peers, speaking detection, v2 negotiation, v1 fallback
+│       ├── VoiceChannelV2.java           # Protocol v2 session: UDP data plane, codec, spatial, RTT
+│       ├── VoiceConfig.java              # Connection, codec, gate and spatial settings
 │       ├── VoiceClientState.java         # Connection states (DISCONNECTED → CONNECTED → IN_ROOM)
 │       ├── VoiceEventListener.java       # Event callback interface
-│       ├── AudioEngine.java              # Audio capture/playback with AudioRecord/AudioTrack + Ring Buffer
-│       └── VoiceForegroundService.java   # Android foreground service for background calls
-└── README.md                             # This file
+│       ├── VoiceStats.java               # Transport, codec, latency, loss and bitrate snapshot
+│       ├── AudioEngine.java              # AudioRecord/AudioTrack, stereo mixing, audiofx effects
+│       ├── VoiceForegroundService.java   # Android foreground service for background calls
+│       ├── audio/NoiseGate.java          # Adaptive floor + hangover gate on the microphone
+│       ├── audio/SpatialField.java       # Per-peer distance attenuation and stereo gains
+│       ├── codec/OpusCodec.java          # Concentus Opus encoder/decoder with in-band FEC
+│       ├── transport/UdpDataChannel.java # Authenticated UDP datagram socket for v2
+│       ├── wire/CallumProtocol.java      # v2 framing shared with every other SDK
+│       └── wire/CallumPacket.java        # Parsed v2 packet
+└── src/test/java/ir/cloudfort/callum/voice/
+    ├── wire/CallumProtocolTest.java      # Byte vectors shared with the Go relay and web SDK
+    └── codec/OpusCodecTest.java          # Frame sizes, FEC cost, DTX, loss concealment
 ```
 
 ---
 
 ## Communication Protocol
 
-### WebSocket Connection
+### Protocol v2 (default)
 
+The SDK connects the same WebSocket control channel as v1, then opens an
+**authenticated UDP data plane** and switches both transports to the v2 framing.
+
+```text
+[1B magic=0xCF][1B version=0x02][1B type][1B roomLen][room][1B peerLen][peer][payload]
+
+audio payload: [4B big-endian sequence][Opus packet | int16 little-endian mono PCM]
+
+types: 01 handshake  02 audio  03 spatial  04 ping   05 pong   06 bye   07 ack   08 error
 ```
+
+- **Room and peer ids are UTF-8** (the Go relay encodes the raw bytes), clamped to the
+  one-byte length header on a code-point boundary. Persian room ids work and match every
+  other SDK byte-for-byte.
+- The framing is identical on UDP datagrams and inside WebSocket binary frames, which is
+  what lets a UDP peer and a browser peer exchange audio without a transcoding hop.
+- **Handshake** (first UDP packet, JSON payload):
+  `{"token","room","peer","proto":2,"codec","frame_ms","spatial","bitrate_bps","client_ts_ns"}`
+- **Handshake ack** (JSON payload) returns the authoritative room settings:
+  `{"proto","codec","frame_ms","spatial","peers":[...],"server_ts_ns","token_expires_at"}`.
+  The SDK transmits whatever the room pins; if it cannot, it raises `onTransportDegraded`
+  instead of sending audio peers cannot decode.
+- **Audio** carries a 32-bit big-endian sequence so receivers see gaps and run concealment.
+- **Spatial** is JSON `{"x","y","z","gain"}`, relayed to the room.
+- **Ping/pong** carries 16 bytes big-endian (`client_ts_ns`, `server_ts_ns`), so
+  `getLatencyMicros()` is a measured round trip, not an estimate.
+
+`CallumProtocolTest` asserts the exact bytes against the vectors the Go test suite and the
+web SDK assert, so the five implementations cannot silently drift apart.
+
+### Codec
+
+`useOpus` (default on) transmits **Opus** with in-band forward error correction, DTX and a
+declared expected packet loss; the room's ack decides. Measured on 2026-12-04 with
+Concentus 1.0.2 at 48 kHz mono, 20 ms frames, 24 kbps target and FEC on: **85 bytes per
+speech frame (~34 kbps)**, and DTX collapses silence to a 1-byte frame — against **768 kbps**
+for the same audio as PCM.
+
+### Legacy v1 (fallback)
+
+When the server does not answer the v2 handshake the SDK keeps the v1 path:
+
+```text
 ws(s)://{server}/ws?room=__lobby__&peer={peerId}&api_key={apiKey}
-```
-
-### Text Message (JSON) — Join Room
-
-```json
-{
-  "type": "join",
-  "room": "room-id",
-  "peer": "user-123",
-  "sampleRate": 48000
-}
-```
-
-### Binary Message (Audio) — Packet Format
-
-```
 [1B RoomLen][RoomID][1B PeerLen][PeerID][PCM Audio Data]
 ```
 
 - **PCM Format**: 16-bit signed integer, mono, 48 kHz
-- Each packet contains the room ID, sender ID, and raw audio data
+- Join is a JSON text message: `{"type":"join","room":"room-id","peer":"user-123","sampleRate":48000}`
 
 ---
 
@@ -116,11 +164,35 @@ Add the dependency in your app's `build.gradle`:
 ```gradle
 // app/build.gradle
 dependencies {
-    implementation 'ir.cloudfort:callum-voice:0.0.2'
+    implementation 'ir.cloudfort:callum-voice:0.0.3'
 }
 ```
 
 Available on [Maven Central](https://central.sonatype.com/artifact/ir.cloudfort/callum-voice/overview).
+Concentus (the pure-Java Opus codec) and OkHttp come in as transitive dependencies; nothing
+has to be added by hand.
+
+If the codec is stripped from the classpath (`OpusCodec.isOpusAvailable()` returns false), the
+SDK still runs v2 with PCM framing and reports the downgrade through `onTransportDegraded`.
+
+#### The documented quickstart
+
+The snippet on cloudfort.ir/docs/java compiles as written:
+
+```java
+import ir.cloudfort.callum.voice.VoiceClient;
+
+VoiceClient client = new VoiceClient("your-api-key");
+client.joinRoom("game-lobby");
+```
+
+The one-argument constructor defaults to the hosted relay (`callem.cloudfort.ir`),
+`AudioEngine` (AudioRecord/AudioTrack), protocol v2 with Opus + UDP, and a generated
+peer id. `client.getLatencyMicros()` and `client.getAudioCodec()` are the measured and
+negotiated values behind the "Latency | Codec" line — no constant is reported.
+
+Pass an explicit `VoiceConfig` (constructor below) whenever the peer id must survive
+reconnects or a room owns identity, because the generated id changes per process.
 
 ### Option B: Local Module
 
@@ -501,6 +573,13 @@ public class VoiceActivity extends AppCompatActivity {
 | `getPeers()` | `Collection<String>` | Get list of peers in room |
 | `addListener(listener)` | `void` | Register event listener |
 | `removeListener(listener)` | `void` | Remove event listener |
+| `setPosition(x, y, z)` | `boolean` | Publish this peer's position to the room (v2 spatial) |
+| `setPosition(x, y, z, gain)` | `boolean` | Position plus source gain |
+| `setListenerYaw(radians)` | `void` | Rotate the listener so peer pans follow the camera |
+| `gainsFor(x, y, z, sourceGain)` | `SpatialField.SpatialGains` | Left/right gains the field computes for a position |
+| `setNoiseGateEnabled(enabled)` | `void` | Bypass or restore the microphone gate at runtime |
+| `measureLatency()` | `void` | Send a v2 ping now; the answer arrives as `onLatencyMeasured` |
+| `getStats()` | `VoiceStats` | Transport, codec, latency, loss, bitrate and effect snapshot |
 | `dispose()` | `void` | Release resources |
 
 ### Properties
@@ -514,6 +593,13 @@ public class VoiceActivity extends AppCompatActivity {
 | `isSpeakerEnabled()` | `boolean` | Whether speaker is enabled |
 | `getCurrentRoom()` | `String` | Current room ID |
 | `getPeers()` | `Collection<String>` | List of peers in room |
+| `getTransport()` | `String` | `"udp"` or `"websocket"` for audio traffic |
+| `isUsingUdp()` | `boolean` | Whether the authenticated UDP data plane is live |
+| `getAudioCodec()` | `String` | `"opus"` or `"pcm16"` as the room pinned it |
+| `getLatencyMicros()` | `long` | Measured round-trip time in microseconds (0 until sampled) |
+| `getLatencyMs()` | `double` | Same measurement in milliseconds |
+| `getMicrophoneLevel()` | `double` | Mic RMS (0–1) as the noise gate sees it |
+| `getDegradedReason()` | `String` | Why v2 did not come up, or `null` |
 
 ---
 
@@ -529,9 +615,25 @@ public class VoiceActivity extends AppCompatActivity {
 | `autoReconnect` | `boolean` | `true` | Auto reconnect on disconnect |
 | `maxReconnectAttempts` | `int` | `5` | Maximum reconnect attempts |
 | `reconnectDelayMs` | `long` | `2000` | Delay between attempts (ms) |
-| `echoCancellation` | `boolean` | `true` | Echo cancellation |
-| `noiseSuppression` | `boolean` | `true` | Noise suppression |
-| `autoGainControl` | `boolean` | `true` | Automatic gain control |
+| `echoCancellation` | `boolean` | `true` | Request the platform AEC (attached only if the device exposes it) |
+| `noiseSuppression` | `boolean` | `true` | Request the platform noise suppressor |
+| `autoGainControl` | `boolean` | `true` | Request the platform AGC |
+| `useProtocolV2` | `boolean` | `true` | Speak protocol v2 (falls back to v1 when the server refuses) |
+| `enableUdp` | `boolean` | `true` | Prefer the authenticated UDP data plane over the control socket |
+| `udpHandshakeTimeoutSeconds` | `int` | `5` | How long to wait for the UDP ack before using the WebSocket carrier |
+| `useOpus` | `boolean` | `true` | Transmit Opus when the room pins it; `false` keeps PCM inside v2 framing |
+| `opusFrameMilliseconds` | `int` | `20` | Frame size — one of 2.5/5/10/20/40/60 ms |
+| `opusBitrate` | `int` | `24000` | Opus target bitrate (bits/s) |
+| `opusComplexity` | `int` | `10` | Encoder complexity 0–10 (`-1` keeps the codec default) |
+| `enableOpusFec` | `boolean` | `true` | Ask for in-band forward error correction in every packet |
+| `expectedPacketLossPercent` | `int` | `10` | Loss the encoder sizes FEC for (libopus takes 0–100) |
+| `enableOpusDtx` | `boolean` | `false` | Discontinuous transmission: skip silence instead of encoding it |
+| `enableNoiseGate` | `boolean` | `true` | Gate the microphone before the encoder |
+| `noiseGateThreshold` | `double` | `0.012` | RMS (0–1) at which the gate opens; `0` keeps the adaptive floor |
+| `noiseGateHangoverMs` | `long` | `220` | How long the gate stays open after speech stops |
+| `enableSpatialAudio` | `boolean` | `true` | Exchange positions and pan remote peers |
+| `spatialMinDistance` | `float` | `1` | Full level within this distance |
+| `spatialMaxDistance` | `float` | `60` | Fully attenuated beyond this distance |
 
 ---
 
@@ -557,6 +659,10 @@ All methods have default empty implementations, so you only override what you ne
 | `onSpeakerDisabled()` | Speaker disabled |
 | `onError(Exception error)` | Error occurred |
 | `onStateChanged(VoiceClientState newState)` | Connection state changed |
+| `onTransportDegraded(String reason)` | v2 could not fully come up (UDP refused, Opus unavailable) |
+| `onCodecChanged(String codec)` | The room pinned `"opus"` or `"pcm16"` |
+| `onLatencyMeasured(long latencyMicros)` | A v2 ping/pong round trip completed |
+| `onPeerMoved(String peerId, float x, float y, float z)` | A peer published a new position |
 
 ---
 
@@ -576,6 +682,9 @@ AudioEngine audio = new AudioEngine(48000); // 48 kHz sample rate
 - **AudioTrack** for speaker playback (VOICE_COMMUNICATION usage)
 - **Ring buffers** for jitter absorption (~2s per peer)
 - **Multi-peer mixing** with automatic volume scaling
+- **Stereo mix with per-peer gains** — spatial placement, slew-limited so gains cannot click
+- **Platform effects** — `NoiseSuppressor`, `AcousticEchoCanceler`, `AutomaticGainControl`
+  attached when the device exposes them, and only then reported as applied
 - **Speaker routing** (earpiece vs loudspeaker)
 - **Wake lock** to keep CPU alive during calls
 
@@ -587,11 +696,15 @@ AudioEngine audio = new AudioEngine(48000); // 48 kHz sample rate
 | `stopCapture()` | Stop microphone capture |
 | `startPlayback()` | Start playback engine |
 | `stopPlayback()` | Stop playback engine |
-| `enqueuePeerAudio(peerId, samples)` | Enqueue audio from a remote peer |
+| `enqueuePeerAudio(peerId, samples)` | Enqueue decoded audio from a remote peer |
+| `setPeerGains(peerId, left, right)` | Pan a peer in the stereo field (from `SpatialField`) |
 | `removePeer(peerId)` | Remove peer's audio buffers |
 | `clearPeers()` | Clear all peer buffers |
 | `setPlaybackVolume(volume)` | Set playback volume (0.0 to 2.0) |
 | `setSpeakerphoneOn(on)` | Route audio to speaker or earpiece |
+| `setPlatformEffects(aec, ns, agc)` | Request the device effects; check what attached below |
+| `isEchoCancellationApplied()` / `isNoiseSuppressionApplied()` / `isAutoGainControlApplied()` | Whether the effect really got attached on this device |
+| `missingPlatformEffects()` | Which requested effects the device does not expose |
 | `keepScreenAwake(context)` | Acquire wake lock |
 | `releaseScreenAwake()` | Release wake lock |
 | `dispose()` | Release all resources |
@@ -661,20 +774,39 @@ private Notification buildNotification() {
 
 ### Audio Format
 
-- **PCM 16-bit signed integer**
-- **Mono** (single channel)
-- **48,000 Hz** sample rate (default)
-- **Bitrate**: ~768 kbps (48000 × 16 × 1)
+**v2 with Opus (default when the room pins it):**
+- **Opus**, 48 kHz mono, 20 ms frames, 24 kbps target, in-band FEC + DTX available
+- Measured on 2026-12-04 against Concentus 1.0.2: **~34 kbps of speech** (85 bytes per
+  20 ms frame with FEC) and 1-byte frames on silence once DTX settles
+
+**v2 with PCM, and the v1 fallback:**
+- **PCM 16-bit signed integer**, little-endian, mono, 48,000 Hz
+- **Bitrate**: 768 kbps (48000 × 16 × 1)
+
+### Latency
+
+`getLatencyMicros()` is a **measured** v2 ping/pong round trip, not a constant. What the SDK
+guarantees is the transport shape: UDP with no retransmission queue ahead of audio, 20 ms
+frames, and a jitter buffer sized by the ring buffers. Any end-to-end figure depends on the
+device, the capture path and the network, so the SDK reports the measurement it took rather
+than asserting a number.
 
 ### Minimum Android Version
 
 - **minSdk 23** (Android 6.0 Marshmallow)
-- Tested on Android 6.0 through Android 14
+- The pure-Java packages (`wire`, `codec`, `audio`, `transport`) are executed on a plain JVM in
+  the unit tests; the Android-specific paths require a device and are not covered by those tests
 
 ### Dependencies
 
-- **OkHttp 4.12.0** — WebSocket client
+- **OkHttp 4.12.0** — WebSocket control channel and v1 audio fallback
+- **Concentus 1.0.2** (`io.github.jaredmdobson:concentus`) — pure-Java libopus port, no native
+  library, so the codec behaves identically on every device. Android's own `MediaCodec`
+  `audio/opus` was ruled out: AOSP's encoder hard-codes `OPUS_SET_DTX(0)` and never sets
+  in-band FEC, so the FEC and DTX settings could not reach the encoder at all, and the encoder
+  is only documented from Android 10 while this SDK supports API 23
 - **AndroidX Annotation** — Nullability annotations
+- **JUnit 4.13.2** (test only) — wire vectors and codec behaviour
 
 ### Thread Safety
 
@@ -703,7 +835,8 @@ For self-hosting, refer to the server's repository.
 
 ## Comparison with C# SDK
 
-This Java SDK is a **1:1 port** of the C# `Callum.Voice` library:
+This Java SDK and the C# `Callum.Voice` library implement the same protocol v2, so a Java peer
+and a C#/MAUI/Unity peer interoperate byte-for-byte:
 
 | Feature | C# SDK | Java SDK |
 |---------|--------|----------|
@@ -711,7 +844,7 @@ This Java SDK is a **1:1 port** of the C# `Callum.Voice` library:
 | VoiceConfig | ✅ | ✅ |
 | VoiceClientState | ✅ | ✅ |
 | IAudioEngine interface | ✅ | ❌ (AudioEngine is concrete) |
-| AudioEngine (Android) | ✅ | ✅ |
+| AudioEngine (platform audio) | ✅ | ✅ |
 | WebSocket | ClientWebSocket | OkHttp |
 | Events | C# events | VoiceEventListener interface |
 | Foreground Service | ✅ | ✅ |
@@ -719,6 +852,15 @@ This Java SDK is a **1:1 port** of the C# `Callum.Voice` library:
 | Auto-Reconnect | ✅ | ✅ |
 | Multi-Peer Mixing | ✅ | ✅ |
 | Jitter Buffer | ✅ | ✅ |
+| Protocol v2 framing | ✅ | ✅ |
+| Authenticated UDP data plane | ✅ (`UdpClient`) | ✅ (`DatagramSocket`) |
+| Opus + in-band FEC + DTX | ✅ (Concentus) | ✅ (Concentus) |
+| FEC-first gap concealment | ✅ | ✅ |
+| Noise gate | ✅ | ✅ |
+| Platform AEC/NS/AGC reporting | n/a | ✅ |
+| Spatial field + stereo mix | ✅ | ✅ |
+| Measured RTT | ✅ | ✅ |
+| Wire vectors under test | ✅ | ✅ |
 
 ### Key Differences
 

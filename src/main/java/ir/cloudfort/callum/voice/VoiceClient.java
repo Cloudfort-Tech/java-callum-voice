@@ -21,6 +21,7 @@ import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.UUID;
 
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -28,15 +29,22 @@ import okhttp3.Response;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
 
+import ir.cloudfort.callum.voice.audio.SpatialField;
+
 /**
  * Cross-platform voice-chat client.
  * Connects to the Go voice service over WebSocket, captures microphone audio
  * via AudioEngine, and plays back remote peer audio.
  */
 public class VoiceClient {
+    /** Relay host the docs advertise. */
+    public static final String DEFAULT_SERVER = "callem.cloudfort.ir";
+
     private static final int SPEAKING_THRESHOLD_CHECK_MS = 80;
     private static final double SPEAKING_RMS_THRESHOLD = 0.012;
     private static final int PEER_RING_CAPACITY = 96000; // ~2s at 48 kHz
+    private static final long LATENCY_PROBE_FIRST_MS = 1500;
+    private static final long LATENCY_PROBE_INTERVAL_MS = 5000;
 
     private final VoiceConfig config;
     private final AudioEngine audio;
@@ -54,7 +62,41 @@ public class VoiceClient {
     private boolean prevMicEnabled;
 
     private final ConcurrentHashMap<String, PeerState> peers = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, float[]> peerPositions = new ConcurrentHashMap<>();
     private Timer speakingTimer;
+    private Timer latencyTimer;
+    private VoiceChannelV2 channel;
+    private volatile String degradedReason;
+    private volatile String lastCodec;
+    private volatile long lastLatencyMicros;
+
+    /**
+     * The documented one-argument form:
+     *
+     * <pre>{@code
+     * VoiceClient client = new VoiceClient("vc_live_YOUR_API_KEY");
+     * client.joinRoom("game-lobby");
+     * }</pre>
+     *
+     * Defaults to the hosted relay, the Android {@link AudioEngine}, a generated
+     * peer id and protocol v2. Pass a {@link VoiceConfig} instead when the peer
+     * id must be stable across reconnects, because the generated one is not.
+     */
+    public VoiceClient(@NonNull String apiKey) {
+        this(defaultConfig(apiKey), new AudioEngine());
+    }
+
+    /** Configuration behind the one-argument constructor. */
+    public static VoiceConfig defaultConfig(String apiKey) {
+        if (apiKey == null || apiKey.trim().isEmpty()) {
+            throw new IllegalArgumentException("Callum API key is required (vc_live_...).");
+        }
+        VoiceConfig config = new VoiceConfig();
+        config.server = DEFAULT_SERVER;
+        config.apiKey = apiKey.trim();
+        config.peerId = "android-" + UUID.randomUUID().toString().replace("-", "");
+        return config;
+    }
 
     public VoiceClient(@NonNull VoiceConfig config, @NonNull AudioEngine audio) {
         this.config = config;
@@ -62,6 +104,52 @@ public class VoiceClient {
 
         audio.setAudioCapturedListener(this::onAudioCaptured);
         audio.setErrorListener(msg -> raiseError(new Exception(msg)));
+
+        // The site promises echo cancellation, noise suppression and gain control.
+        // Those are platform processors on Android, so the config has to actually
+        // reach the audio session instead of sitting unread.
+        audio.setPlatformEffects(config.echoCancellation, config.noiseSuppression, config.autoGainControl);
+
+        if (config.useProtocolV2) attachChannel();
+    }
+
+    /** Create and hook up the v2 data plane (Opus + authenticated UDP + spatial). */
+    private void attachChannel() {
+        if (channel != null) return;
+
+        VoiceChannelV2 next = new VoiceChannelV2(config, new VoiceChannelV2.Control() {
+            @Override
+            public void sendText(String json) {
+                VoiceClient.this.sendText(json);
+            }
+
+            @Override
+            public void sendBinary(byte[] data) {
+                VoiceClient.this.sendBinary(data);
+            }
+        }, new VoiceChannelV2.Listener() {
+            @Override
+            public void onPcmReady(String peerId, short[] samples) {
+                handlePeerAudio(peerId, samples);
+            }
+
+            @Override
+            public void onPeerPosition(String peerId, float x, float y, float z) {
+                onPeerPositionChanged(peerId, x, y, z);
+            }
+
+            @Override
+            public void onDegraded(String reason) {
+                notifyTransportDegraded(reason);
+            }
+
+            @Override
+            public void onCodecConfigured(String codec) {
+                reportCodec(codec);
+            }
+        });
+
+        channel = next;
     }
 
     public void addListener(VoiceEventListener listener) {
@@ -105,6 +193,8 @@ public class VoiceClient {
 
         setState(VoiceClientState.CONNECTING);
 
+        if (channel == null && config.useProtocolV2) attachChannel();
+
         String scheme = resolveScheme();
         String encodedPeerId;
         String encodedApiKey;
@@ -117,7 +207,8 @@ public class VoiceClient {
         String url = scheme + "://" + config.server + "/ws"
             + "?room=__lobby__"
             + "&peer=" + encodedPeerId
-            + "&api_key=" + encodedApiKey;
+            + "&api_key=" + encodedApiKey
+            + (channel != null ? channel.queryParams() : "");
 
         httpClient = new OkHttpClient.Builder()
             .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -196,16 +287,32 @@ public class VoiceClient {
 
         audio.startPlayback();
 
+        if (channel != null) {
+            channel.setRoom(roomId);
+            channel.clearPeers();
+        }
+        peerPositions.clear();
+
         try {
             JSONObject joinObj = new JSONObject();
             joinObj.put("type", "join");
             joinObj.put("room", roomId);
             joinObj.put("peer", config.peerId);
             joinObj.put("sampleRate", audio.getSampleRate());
+            if (channel != null) {
+                joinObj.put("proto", 2);
+                joinObj.put("codec", config.useOpus ? "opus" : "pcm16");
+                joinObj.put("frame_ms", config.opusFrameMilliseconds);
+                joinObj.put("spatial", config.enableSpatialAudio);
+            }
             sendText(joinObj.toString());
         } catch (Exception e) {
             raiseError(e);
         }
+
+        // Declares v2 intent so the relay pins the room codec and issues a UDP
+        // token, even for a server that accepts the join without them.
+        if (channel != null) channel.announce();
 
         currentRoom = roomId;
         setState(VoiceClientState.IN_ROOM);
@@ -218,6 +325,22 @@ public class VoiceClient {
             }
         }, 0, SPEAKING_THRESHOLD_CHECK_MS);
 
+        // The advertised latency has to come from a measured round trip, so the
+        // probe runs on a timer instead of only when an app remembers to ask.
+        if (channel != null) {
+            latencyTimer = new Timer();
+            latencyTimer.scheduleAtFixedRate(new TimerTask() {
+                @Override
+                public void run() {
+                    if (channel == null) return;
+                    reportLatency();
+                    // A data plane that came up after a failure is no longer degraded.
+                    if (channel.hasUdp()) degradedReason = null;
+                    channel.measureLatency();
+                }
+            }, LATENCY_PROBE_FIRST_MS, LATENCY_PROBE_INTERVAL_MS);
+        }
+
         notifyRoomJoined(roomId);
     }
 
@@ -229,13 +352,23 @@ public class VoiceClient {
             speakingTimer.cancel();
             speakingTimer = null;
         }
+        if (latencyTimer != null) {
+            latencyTimer.cancel();
+            latencyTimer = null;
+        }
 
         String room = currentRoom;
 
         List<String> peerIdsCopy = new ArrayList<>(peers.keySet());
         peers.clear();
+        peerPositions.clear();
         for (String peerId : peerIdsCopy) {
             notifyPeerLeft(peerId);
+        }
+
+        if (channel != null) {
+            channel.clearPeers();
+            channel.deactivate();
         }
 
         audio.clearPeers();
@@ -303,24 +436,178 @@ public class VoiceClient {
         return peer != null && peer.isSpeaking;
     }
 
+    // ────────────────────────────────────────────────────────────
+    // v2 surface: transport, codec, latency, spatial field
+    // ────────────────────────────────────────────────────────────
+
+    /** {@code "udp"} when the authenticated data plane is up, otherwise {@code "websocket"}. */
+    public String getTransport() {
+        return channel == null ? "websocket" : channel.transportName();
+    }
+
+    /** True when voice travels over UDP rather than the control connection. */
+    public boolean isUsingUdp() {
+        return channel != null && channel.hasUdp();
+    }
+
+    /** {@code "opus"} once the room codec is negotiated, otherwise {@code "pcm16"}. */
+    public String getAudioCodec() {
+        return channel == null ? "pcm16" : channel.codecName();
+    }
+
+    /** Last measured round-trip time in microseconds, or 0 before the first sample. */
+    public long getLatencyMicros() {
+        return channel == null ? 0 : channel.latencyNanos() / 1000L;
+    }
+
+    /** Last measured round-trip time in milliseconds. */
+    public double getLatencyMs() {
+        return getLatencyMicros() / 1000.0;
+    }
+
+    /** Current microphone level (RMS, 0-1) as the noise gate measured it. */
+    public double getMicrophoneLevel() {
+        return channel == null ? 0 : channel.gate().getLastLevel();
+    }
+
+    /** Why v2 did not come up (or dropped), or null while the data plane is healthy. */
+    public String getDegradedReason() {
+        return degradedReason;
+    }
+
+    /** Force the noise gate open or closed at runtime. */
+    public void setNoiseGateEnabled(boolean enabled) {
+        if (channel != null) channel.gate().setEnabled(enabled);
+    }
+
+    /**
+     * Publish where the local listener is. Remote peers are panned against this
+     * position, which is what turns the room into a spatial field.
+     *
+     * @return false when protocol v2 is off or the session is not in a room.
+     */
+    public boolean setPosition(float x, float y, float z) {
+        return setPosition(x, y, z, 1f);
+    }
+
+    public boolean setPosition(float x, float y, float z, float gain) {
+        if (channel == null || !channel.isActive()) return false;
+        channel.publishPosition(x, y, z, gain);
+        return true;
+    }
+
+    /** Which way the listener is facing, in radians, for azimuth-only panning. */
+    public void setListenerYaw(float radians) {
+        if (channel != null) channel.field().setYawRadians(radians);
+    }
+
+    /** Per-peer left/right gains for a source position in the local field. */
+    public SpatialField.SpatialGains gainsFor(float x, float y, float z, float sourceGain) {
+        return channel == null ? null : channel.gainsFor(x, y, z, sourceGain);
+    }
+
+    /** Ask the relay for a fresh round-trip sample; the result arrives on onLatencyMeasured. */
+    public void measureLatency() {
+        if (channel != null) channel.measureLatency();
+    }
+
+    /** Point-in-time counters, all measured by this client rather than estimated. */
+    public VoiceStats getStats() {
+        VoiceStats stats = new VoiceStats();
+        stats.state = state;
+        stats.room = currentRoom;
+        stats.peers = peers.size();
+        stats.micEnabled = micEnabled;
+        stats.speakerEnabled = speakerEnabled;
+        stats.transport = getTransport();
+        stats.codec = getAudioCodec();
+        stats.latencyMicros = getLatencyMicros();
+        stats.microphoneLevel = getMicrophoneLevel();
+        stats.degradedReason = degradedReason;
+        stats.protocolV2 = channel != null && channel.isActive();
+        if (channel != null) {
+            stats.audioFramesReceived = channel.audioFramesReceived();
+            stats.packetsLost = channel.packetsLost();
+            stats.framesConcealed = channel.concealedFrames();
+            stats.framesEncoded = channel.framesEncoded();
+            stats.bytesTransmitted = channel.bytesOut();
+            stats.inbandFec = channel.usingInbandFec();
+        }
+        stats.echoCancellationApplied = audio.isEchoCancellationApplied();
+        stats.noiseSuppressionApplied = audio.isNoiseSuppressionApplied();
+        stats.autoGainControlApplied = audio.isAutoGainControlApplied();
+        return stats;
+    }
+
+    private void reportCodec(String codec) {
+        if (codec == null || codec.equals(lastCodec)) return;
+        lastCodec = codec;
+        mainHandler.post(() -> {
+            for (VoiceEventListener listener : listeners) {
+                listener.onCodecChanged(codec);
+            }
+        });
+    }
+
+    private void reportLatency() {
+        long micros = getLatencyMicros();
+        if (micros == 0 || micros == lastLatencyMicros) return;
+        lastLatencyMicros = micros;
+        mainHandler.post(() -> {
+            for (VoiceEventListener listener : listeners) {
+                listener.onLatencyMeasured(micros);
+            }
+        });
+    }
+
+    private void notifyTransportDegraded(String reason) {
+        degradedReason = reason;
+        mainHandler.post(() -> {
+            for (VoiceEventListener listener : listeners) {
+                listener.onTransportDegraded(reason);
+            }
+        });
+    }
+
+    private void notifyPeerMoved(String peerId, float x, float y, float z) {
+        mainHandler.post(() -> {
+            for (VoiceEventListener listener : listeners) {
+                listener.onPeerMoved(peerId, x, y, z);
+            }
+        });
+    }
+
     public void dispose() {
         config.autoReconnect = false;
         cleanup();
+
+        if (channel != null) {
+            channel.dispose();
+            channel = null;
+        }
+        audio.setAudioCapturedListener(null);
     }
 
     private void handleTextMessage(String text) {
+        // The v2 channel owns its own control messages (udp_token, hello_ack,
+        // pong, error); anything else is the app's business.
+        if (channel != null && channel.onControlText(text)) return;
+
+        // A server that predates v2 reports failures as plain text. Surface the
+        // reason instead of dropping the fact that the upgrade never happened.
         try {
             JSONObject msg = new JSONObject(text);
-            String type = msg.optString("type");
-            if ("udp_token".equals(type)) {
-                // Handle UDP token if needed
+            if ("error".equals(msg.optString("type"))) {
+                notifyTransportDegraded(msg.optString("error", "server error"));
             }
-        } catch (Exception e) {
-            raiseError(e);
+        } catch (Exception ignored) {
+            // Non-JSON text is nothing this client consumes.
         }
     }
 
     private void handleBinaryMessage(byte[] data) {
+        // v2 frames carry the 0xCF envelope; a v1 relay sends headerless PCM.
+        if (channel != null && channel.tryHandleBinary(data)) return;
         if (data.length < 4) return;
 
         int roomLen = data[0] & 0xFF;
@@ -381,6 +668,10 @@ public class VoiceClient {
     private void onAudioCaptured(short[] samples) {
         if (!micEnabled || webSocket == null) return;
 
+        // v2 owns the frame once the channel is live (gate, Opus, UDP), so the
+        // legacy PCM write below only runs for a v1 session.
+        if (channel != null && channel.sendCaptured(samples)) return;
+
         byte[] bytes = new byte[samples.length * 2];
         ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(samples);
         sendBinary(bytes);
@@ -400,6 +691,19 @@ public class VoiceClient {
                 raiseError(e);
             }
         }
+    }
+
+    private void onPeerPositionChanged(String peerId, float x, float y, float z) {
+        peerPositions.put(peerId, new float[]{x, y, z});
+        notifyPeerMoved(peerId, x, y, z);
+
+        if (!config.enableSpatialAudio || channel == null) return;
+
+        // The pan is computed here against the local listener position and handed
+        // to the mixer, which slews to it: a peer moving behind you changes the
+        // stereo image without a step in the audio.
+        SpatialField.SpatialGains gains = channel.gainsFor(x, y, z, 1f);
+        audio.setPeerGains(peerId, gains.getLeft(), gains.getRight());
     }
 
     private void handleClose(int code, String description) {
@@ -437,6 +741,20 @@ public class VoiceClient {
             speakingTimer.cancel();
             speakingTimer = null;
         }
+        if (latencyTimer != null) {
+            latencyTimer.cancel();
+            latencyTimer = null;
+        }
+
+        // The channel survives the disconnect so a reconnect can rejoin, but the
+        // data plane and its per-peer decoders belong to the old room.
+        if (channel != null) {
+            channel.clearPeers();
+            channel.deactivate();
+            channel.setRoom("");
+        }
+        peerPositions.clear();
+        degradedReason = null;
 
         audio.clearPeers();
         audio.stopPlayback();

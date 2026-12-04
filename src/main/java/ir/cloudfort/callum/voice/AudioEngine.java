@@ -11,6 +11,8 @@ import android.os.Build;
 import android.os.PowerManager;
 import android.util.Log;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -23,6 +25,8 @@ public class AudioEngine {
     private static final int FRAME_SAMPLES = 960;        // 20ms at 48 kHz
     private static final int JITTER_FRAMES = 4;          // 80ms jitter buffer
     private static final int MIX_SAMPLES = FRAME_SAMPLES * JITTER_FRAMES; // 3840
+    /** Fraction of the remaining gain error closed per mixer callback. */
+    private static final float GAIN_SLEW = 0.25f;
 
     /**
      * Ring buffer for peer audio data.
@@ -32,6 +36,10 @@ public class AudioEngine {
         private int writePos = 0;
         private int length = 0;
         private final Object lock = new Object();
+        private float leftGain = 1f;
+        private float rightGain = 1f;
+        private float targetLeft = 1f;
+        private float targetRight = 1f;
 
         public void enqueue(short[] samples) {
             synchronized (lock) {
@@ -47,15 +55,51 @@ public class AudioEngine {
             }
         }
 
-        public int read(short[] dest, int maxSamples) {
+        /**
+         * Add this peer's queued audio into a stereo interleaved mix buffer with
+         * its spatial gains. Accumulating rather than replacing is what lets more
+         * than one peer be heard at a time.
+         *
+         * @param interleaved L,R,L,R… destination
+         * @param maxFrames   frames (not samples) to consume
+         * @return frames mixed
+         */
+        public int mixIntoStereo(short[] interleaved, int maxFrames) {
             synchronized (lock) {
-                int count = Math.min(length, maxSamples);
+                int frames = Math.min(length, maxFrames);
+                if (frames == 0) return 0;
+
+                // Slew toward the target so a peer crossing the field does not
+                // step-click. One step per call, which is one mixer callback.
+                leftGain += (targetLeft - leftGain) * GAIN_SLEW;
+                rightGain += (targetRight - rightGain) * GAIN_SLEW;
+
                 int start = (writePos - length + PEER_RING_CAPACITY) % PEER_RING_CAPACITY;
-                for (int i = 0; i < count; i++) {
-                    dest[i] = buffer[(start + i) % PEER_RING_CAPACITY];
+                int capacity = interleaved.length / 2;
+                for (int i = 0; i < frames; i++) {
+                    short sample = buffer[(start + i) % PEER_RING_CAPACITY];
+                    int frame = i;
+                    if (frame >= capacity) break;
+                    interleaved[frame * 2] = addClamped(interleaved[frame * 2], sample * leftGain);
+                    interleaved[frame * 2 + 1] = addClamped(interleaved[frame * 2 + 1], sample * rightGain);
                 }
-                length -= count;
-                return count;
+                length -= frames;
+                return frames;
+            }
+        }
+
+        static short addClamped(short current, double addition) {
+            double sum = current + addition;
+            if (sum > Short.MAX_VALUE) return Short.MAX_VALUE;
+            if (sum < Short.MIN_VALUE) return Short.MIN_VALUE;
+            return (short) sum;
+        }
+
+        /** Spatial placement for this peer; the mixer slews toward it. */
+        public void setGains(float left, float right) {
+            synchronized (lock) {
+                targetLeft = left;
+                targetRight = right;
             }
         }
 
@@ -86,8 +130,95 @@ public class AudioEngine {
     private PowerManager.WakeLock wakeLock;
     private float volume = 1.0f;
 
+    /**
+     * Platform pre-processing on the capture path. Whether each effect exists at
+     * all is a device property, so the applied state is readable rather than
+     * assumed: VOICE_COMMUNICATION asks for the call profile, and android.media
+     * .audiofx attaches the individual processors when the device offers them.
+     */
+    private android.media.audiofx.AcousticEchoCanceler echoCanceler;
+    private android.media.audiofx.NoiseSuppressor noiseSuppressor;
+    private android.media.audiofx.AutomaticGainControl gainControl;
+    private boolean echoCancellationRequested = true;
+    private boolean noiseSuppressionRequested = true;
+    private boolean autoGainControlRequested = true;
+
     private AudioCapturedListener audioCapturedListener;
     private ErrorListener errorListener;
+
+    /** Request the platform processors before startCapture(); all default to on. */
+    public void setPlatformEffects(boolean echoCancellation, boolean noiseSuppression, boolean autoGainControl) {
+        echoCancellationRequested = echoCancellation;
+        noiseSuppressionRequested = noiseSuppression;
+        autoGainControlRequested = autoGainControl;
+    }
+
+    /** True only when the device exposes an echo canceler and it was attached. */
+    public boolean isEchoCancellationApplied() {
+        return echoCanceler != null && echoCanceler.getEnabled();
+    }
+
+    public boolean isNoiseSuppressionApplied() {
+        return noiseSuppressor != null && noiseSuppressor.getEnabled();
+    }
+
+    public boolean isAutoGainControlApplied() {
+        return gainControl != null && gainControl.getEnabled();
+    }
+
+    /** A requested effect the hardware does not provide, e.g. "noiseSuppression". */
+    public List<String> missingPlatformEffects() {
+        List<String> missing = new ArrayList<>();
+        if (echoCancellationRequested && !isEchoCancellationApplied()) missing.add("echoCancellation");
+        if (noiseSuppressionRequested && !isNoiseSuppressionApplied()) missing.add("noiseSuppression");
+        if (autoGainControlRequested && !isAutoGainControlApplied()) missing.add("autoGainControl");
+        return missing;
+    }
+
+    private void attachPlatformEffects(int sessionId) {
+        try {
+            if (echoCancellationRequested
+                && android.media.audiofx.AcousticEchoCanceler.isAvailable()) {
+                echoCanceler = android.media.audiofx.AcousticEchoCanceler.create(sessionId);
+                if (echoCanceler != null) echoCanceler.setEnabled(true);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "AcousticEchoCanceler unavailable: " + e.getMessage());
+        }
+        try {
+            if (noiseSuppressionRequested
+                && android.media.audiofx.NoiseSuppressor.isAvailable()) {
+                noiseSuppressor = android.media.audiofx.NoiseSuppressor.create(sessionId);
+                if (noiseSuppressor != null) noiseSuppressor.setEnabled(true);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "NoiseSuppressor unavailable: " + e.getMessage());
+        }
+        try {
+            if (autoGainControlRequested
+                && android.media.audiofx.AutomaticGainControl.isAvailable()) {
+                gainControl = android.media.audiofx.AutomaticGainControl.create(sessionId);
+                if (gainControl != null) gainControl.setEnabled(true);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "AutomaticGainControl unavailable: " + e.getMessage());
+        }
+    }
+
+    private void releasePlatformEffects() {
+        if (echoCanceler != null) {
+            echoCanceler.release();
+            echoCanceler = null;
+        }
+        if (noiseSuppressor != null) {
+            noiseSuppressor.release();
+            noiseSuppressor = null;
+        }
+        if (gainControl != null) {
+            gainControl.release();
+            gainControl = null;
+        }
+    }
 
     public interface AudioCapturedListener {
         void onAudioCaptured(short[] samples);
@@ -146,6 +277,7 @@ public class AudioEngine {
         }
 
         recorder.startRecording();
+        attachPlatformEffects(recorder.getAudioSessionId());
         captureRunning = true;
 
         captureThread = new Thread(this::captureLoop, "AudioRecord-Capture");
@@ -183,6 +315,7 @@ public class AudioEngine {
      */
     public void stopCapture() {
         captureRunning = false;
+        releasePlatformEffects();
         if (captureThread != null) {
             try {
                 captureThread.join(2000);
@@ -211,12 +344,13 @@ public class AudioEngine {
 
         int minBuf = AudioTrack.getMinBufferSize(
             sampleRate,
-            android.media.AudioFormat.CHANNEL_OUT_MONO,
+            android.media.AudioFormat.CHANNEL_OUT_STEREO,
             android.media.AudioFormat.ENCODING_PCM_16BIT
         );
         if (minBuf <= 0) minBuf = 4096;
 
-        int trackBuf = Math.max(minBuf * 8, MIX_SAMPLES * 4);
+        // Buffer sizes are in bytes: two channels x two bytes per frame.
+        int trackBuf = Math.max(minBuf * 8, MIX_SAMPLES * 2 * 2);
 
         AudioAttributes attrs = new AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -226,7 +360,7 @@ public class AudioEngine {
         AudioFormat fmt = new AudioFormat.Builder()
             .setSampleRate(sampleRate)
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
             .build();
 
         player = new AudioTrack.Builder()
@@ -270,7 +404,9 @@ public class AudioEngine {
     }
 
     private void playbackLoop() {
-        short[] mixBuffer = new short[MIX_SAMPLES];
+        // Stereo interleaved: two shorts per frame, which is what carries a
+        // peer's left/right spatial gains to the ear that should hear them.
+        short[] mixBuffer = new short[MIX_SAMPLES * 2];
         int warmupFrames = JITTER_FRAMES * 4; // ~320ms
 
         try {
@@ -291,20 +427,8 @@ public class AudioEngine {
                     warmupFrames = 0;
                 }
 
-                int peerCount = peerQueues.size();
-                if (peerCount > 0) {
-                    float peerScale = Math.min(1.0f, 0.8f / peerCount);
-
-                    for (PeerRing ring : peerQueues.values()) {
-                        int read = ring.read(mixBuffer, MIX_SAMPLES);
-                        if (read > 0) hasData = true;
-                    }
-
-                    if (peerCount > 1) {
-                        for (int i = 0; i < mixBuffer.length; i++) {
-                            mixBuffer[i] = (short) (mixBuffer[i] * peerScale);
-                        }
-                    }
+                for (PeerRing ring : peerQueues.values()) {
+                    if (ring.mixIntoStereo(mixBuffer, MIX_SAMPLES) > 0) hasData = true;
                 }
 
                 player.write(mixBuffer, 0, mixBuffer.length);
@@ -360,6 +484,14 @@ public class AudioEngine {
             peerQueues.put(peerId, ring);
         }
         ring.enqueue(samples);
+    }
+
+    /**
+     * Place a peer in the stereo field. Gains are linear per ear and the mixer
+     * slews toward them, so a call here does not click.
+     */
+    public void setPeerGains(String peerId, float left, float right) {
+        peerQueues.computeIfAbsent(peerId, k -> new PeerRing()).setGains(left, right);
     }
 
     /**

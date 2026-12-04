@@ -52,4 +52,19 @@ public interface VoiceEventListener {
 
     /** Connection state changed. */
     default void onStateChanged(VoiceClientState newState) {}
+
+    /**
+     * The v2 upgrade or the UDP data plane did not come up; audio keeps flowing
+     * over the WebSocket control channel in the same framing.
+     */
+    default void onTransportDegraded(String reason) {}
+
+    /** The room's negotiated codec changed ("opus" or "pcm16"). */
+    default void onCodecChanged(String codec) {}
+
+    /** A fresh round-trip measurement, in microseconds. */
+    default void onLatencyMeasured(long latencyMicros) {}
+
+    /** A remote peer reported a new position in the spatial field. */
+    default void onPeerMoved(String peerId, float x, float y, float z) {}
 }

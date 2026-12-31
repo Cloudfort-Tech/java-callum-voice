@@ -96,7 +96,11 @@ public class VoiceClient {
     private volatile VoiceClientState state = VoiceClientState.DISCONNECTED;
     private volatile String currentRoom;
     private volatile boolean micEnabled;
-    private boolean speakerEnabled;
+    // The Android engine routes a fresh AudioTrack to the loudspeaker unless the host asks for
+    // the earpiece, so the client starts in that state: a false default made isSpeakerEnabled()
+    // report the earpiece while audio was actually coming out of the speaker, and the first
+    // toggleSpeaker() tap changed nothing the user could hear.
+    private boolean speakerEnabled = true;
     private int reconnectAttempts;
     private String prevRoom;
     private boolean prevMicEnabled;
@@ -229,6 +233,16 @@ public class VoiceClient {
                 // notice that UDP never came up.
                 degradedReason = reason;
                 raiseError(new Exception(reason));
+            }
+
+            @Override
+            public void onPeersListed(String[] peerIds) {
+                for (String peerId : peerIds) {
+                    if (!peers.containsKey(peerId)) {
+                        peers.put(peerId, new PeerState(peerId));
+                        notifyPeerJoined(peerId);
+                    }
+                }
             }
         });
 

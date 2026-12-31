@@ -1,6 +1,7 @@
 package ir.cloudfort.callum.voice;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -46,5 +47,27 @@ public class VoiceClientDefaultsTest {
         } catch (IllegalArgumentException expected) {
             // documented behaviour
         }
+    }
+
+    /**
+     * A mobile call that is inaudible reads as "no audio comes back", and on Android the usual
+     * cause is the route: {@code MODE_IN_COMMUNICATION} sends playback to the earpiece unless
+     * the app asks for the loudspeaker. The engine therefore defaults to the speaker, and the
+     * choice has to survive being made <em>before</em> an AudioTrack exists — earlier it was
+     * dropped on the floor, because routing needed a live track and nothing re-applied it when
+     * one was finally built. {@code VoiceClient} itself cannot be constructed on a plain JVM (a
+     * main-thread {@code Handler}), so this asserts the route the client inherits, on the engine.
+     */
+    @Test
+    public void loudspeakerIsTheDefaultAndTheChoiceIsRememberedBeforeATrackExists() {
+        AudioEngine engine = new AudioEngine();
+        assertTrue("mobile playback defaults to the loudspeaker", engine.preferSpeaker());
+
+        engine.setSpeakerphoneOn(false);
+        assertFalse("an earpiece request made with no track built is stored, not lost",
+            engine.preferSpeaker());
+
+        engine.setSpeakerphoneOn(true);
+        assertTrue("the host can go back to the speaker", engine.preferSpeaker());
     }
 }

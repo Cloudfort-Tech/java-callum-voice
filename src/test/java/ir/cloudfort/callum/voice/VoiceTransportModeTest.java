@@ -13,6 +13,7 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -116,6 +117,7 @@ public class VoiceTransportModeTest {
         final AtomicInteger binaryFrames = new AtomicInteger();
         final List<String> degraded = Collections.synchronizedList(new ArrayList<String>());
         final List<String> failed = Collections.synchronizedList(new ArrayList<String>());
+        final List<String> listed = Collections.synchronizedList(new ArrayList<String>());
 
         @Override
         public void sendText(String json) {
@@ -146,6 +148,11 @@ public class VoiceTransportModeTest {
         @Override
         public void onTransportFailed(String reason) {
             failed.add(reason);
+        }
+
+        @Override
+        public void onPeersListed(String[] peerIds) {
+            listed.addAll(Arrays.asList(peerIds));
         }
     }
 
@@ -245,7 +252,8 @@ public class VoiceTransportModeTest {
         }, timeoutMs);
     }
 
-    /** Spans the whole handshake window proving the plane never came up. */    private static boolean neverBinds(VoiceChannelV2 channel, long windowMs) {
+    /** Spans the whole handshake window proving the plane never came up. */
+    private static boolean neverBinds(VoiceChannelV2 channel, long windowMs) {
         long deadline = System.currentTimeMillis() + windowMs;
         while (System.currentTimeMillis() < deadline) {
             if (channel.hasUdp()) return false;
@@ -260,6 +268,60 @@ public class VoiceTransportModeTest {
     }
 
     // ── 2. UDP mode refuses the WebSocket carry ──────────────────────
+
+    /**
+     * The relay pushes its UDP token at connect — while the client is still in the room
+     * the URL handed it — and only re-pushes it at the token's half-life. A channel that
+     * binds on the token alone therefore never reaches the fast plane in the room the
+     * caller actually joined, and the session stays on WebSocket forever.
+     */
+    @Test
+    public void tokenIssuedBeforeTheRoomBindsWhenTheRoomIsChosen() throws Exception {
+        FakeRelay relay = new FakeRelay(true);
+        cleanup.add(relay);
+        Recorder rec = new Recorder();
+        VoiceConfig config = config(TransportMode.AUTO);
+        VoiceChannelV2 channel = new VoiceChannelV2(config, rec, rec);
+
+        channel.onControlText(udpToken("127.0.0.1", relay.port()));
+        assertTrue("no room is chosen yet, so no plane may open", neverBinds(channel, 700));
+
+        channel.setRoom("room-42");
+        assertTrue("choosing the room completes the bind the token started",
+            bindsWithin(channel, 4000));
+        assertEquals("udp", channel.transportName());
+        assertTrue("the handshake has to reach the relay", relay.handshakeCount.get() > 0);
+        assertTrue(rec.failed.isEmpty());
+    }
+
+    /**
+     * The room's members arrive in the name, not in the audio: the relay answers
+     * {@code hello_ack} / {@code join_ack} with a peer list, and a client that waits for
+     * a packet before it lists anyone reports an empty call to a room that is full.
+     */
+    @Test
+    public void ackNamesRoomMembersThatHaveNotSpoken() {
+        Recorder rec = new Recorder();
+        VoiceConfig config = config(TransportMode.AUTO);
+        VoiceChannelV2 channel = new VoiceChannelV2(config, rec, rec);
+        channel.setRoom("room-42");
+
+        assertTrue(channel.onControlText("{\"type\":\"hello_ack\",\"codec\":\"pcm16\",\"peers\":[\"web-C\",\""
+            + config.peerId + "\"]}"));
+        assertEquals("the announced roster is the peer list until audio arrives",
+            Collections.singletonList("web-C"), rec.listed);
+
+        // An ack answering a room the client already switched away from must not
+        // repopulate the list with that room's strangers.
+        channel.setRoom("room-43");
+        channel.onControlText("{\"type\":\"join_ack\",\"codec\":\"pcm16\",\"room\":\"room-42\","
+            + "\"peers\":[\"stale-D\"]}");
+        assertFalse("a stale room's roster is ignored", rec.listed.contains("stale-D"));
+
+        channel.onControlText("{\"type\":\"join_ack\",\"codec\":\"pcm16\",\"room\":\"room-43\","
+            + "\"peers\":[\"late-E\"]}");
+        assertTrue("the current room's roster is taken", rec.listed.contains("late-E"));
+    }
 
     @Test
     public void udpModeRefusesWebSocketAudioCarryWhenThePlaneIsUp() throws Exception {

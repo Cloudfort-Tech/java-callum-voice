@@ -50,6 +50,13 @@ final class VoiceChannelV2 {
          * app is told as an error and the microphone stays quiet.
          */
         void onTransportFailed(String reason);
+
+        /**
+         * The relay named the room's current members in its {@code hello_ack} /
+         * {@code join_ack}. A peer that has not spoken yet is still in the room, and a
+         * client that only lists the streams it can hear reports an empty call.
+         */
+        void onPeersListed(String[] peerIds);
     }
 
     /** Minimum spacing between RTT reports sent back on the control channel. */
@@ -83,6 +90,8 @@ final class VoiceChannelV2 {
     /** UDP is mandatory and refused the WebSocket carry: report that once, not per frame. */
     private volatile boolean udpCarryRefusedReported;
     private long sendSeq;
+    // Volatile: bindUdp() is reached from the WebSocket receive thread after setRoom()
+    // wrote the room on the caller's thread, and a stale empty read skips the plane.
     private volatile String room = "";
     private String roomCodec = CallumProtocol.CODEC_OPUS;
     private boolean roomUsesOpus;
@@ -184,6 +193,9 @@ final class VoiceChannelV2 {
         // on the next join instead of dropping audio in a live session.
         sessionMode = config.transportMode;
         udpCarryRefusedReported = false;
+        // The room is one of the three things a handshake needs, and it is the only
+        // one that arrives after the token, so a bind is retried here.
+        bindUdp();
     }
 
     /** The mode this room is actually running under (see {@link #setRoom}). */
@@ -251,6 +263,27 @@ final class VoiceChannelV2 {
 
             if ("hello_ack".equals(type) || "join_ack".equals(type)) {
                 if (msg.has("codec")) configureRoom(msg.optString("codec"));
+                // The relay lists the members of the room it answered for. join_ack echoes
+                // that room; an ack for a room this client already left must not repopulate
+                // the list with its strangers.
+                String announced = msg.optString("room", "");
+                if (!room.isEmpty() && (announced.isEmpty() || announced.equals(room))) {
+                    org.json.JSONArray listed = msg.optJSONArray("peers");
+                    if (listed != null && listed.length() > 0) {
+                        String[] ids = new String[listed.length()];
+                        int kept = 0;
+                        for (int i = 0; i < listed.length(); i++) {
+                            String id = listed.optString(i, "");
+                            if (id.isEmpty() || id.equals(config.peerId)) continue;
+                            ids[kept++] = id;
+                        }
+                        if (kept > 0) listener.onPeersListed(java.util.Arrays.copyOf(ids, kept));
+                    }
+                }
+                // The token arrives at connect, before a room is chosen, and the relay only
+                // re-pushes it at its half-life. Binding on the token alone therefore never
+                // reaches UDP in the room the client actually joined.
+                bindUdp();
                 return true;
             }
 

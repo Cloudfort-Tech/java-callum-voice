@@ -131,6 +131,14 @@ public class AudioEngine {
     private float volume = 1.0f;
 
     /**
+     * Loudspeaker preference, applied as soon as the AudioTrack exists. Null means the host
+     * has not chosen: MODE_IN_COMMUNICATION routes to the earpiece unless the app says
+     * otherwise, which reads as "nothing comes back" on a phone nobody holds to its ear, so
+     * the loudspeaker is the default and the host can still ask for the earpiece.
+     */
+    private Boolean speakerPreferred;
+
+    /**
      * Platform pre-processing on the capture path. Whether each effect exists at
      * all is a device property, so the applied state is readable rather than
      * assumed: VOICE_COMMUNICATION asks for the call profile, and android.media
@@ -392,6 +400,10 @@ public class AudioEngine {
                     if (target > 0) {
                         am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, target, 0);
                     }
+                    // The output device is chosen on the track itself, so it only works once
+                    // the track exists: a setSpeakerphoneOn() issued before the room was joined
+                    // used to be dropped, and MODE_IN_COMMUNICATION then keeps the earpiece.
+                    applyOutputRouting(am);
                 }
             }
         } catch (Exception e) {
@@ -407,24 +419,27 @@ public class AudioEngine {
         // Stereo interleaved: two shorts per frame, which is what carries a
         // peer's left/right spatial gains to the ear that should hear them.
         short[] mixBuffer = new short[MIX_SAMPLES * 2];
-        int warmupFrames = JITTER_FRAMES * 4; // ~320ms
+        // Jitter pre-buffer, in samples: PeerRing.available() counts mono samples, so the
+        // threshold this replaces was written in frames and opened on 16 samples (0.33 ms)
+        // instead of 80 ms of audio — no jitter cover at all.
+        int warmupSamples = FRAME_SAMPLES * JITTER_FRAMES;
 
         try {
             while (playbackRunning) {
                 java.util.Arrays.fill(mixBuffer, (short) 0);
                 boolean hasData = false;
 
-                if (warmupFrames > 0) {
+                if (warmupSamples > 0) {
                     int totalAvailable = 0;
                     for (PeerRing ring : peerQueues.values()) {
                         totalAvailable += ring.available();
                     }
-                    if (totalAvailable < warmupFrames) {
+                    if (totalAvailable < warmupSamples) {
                         player.write(mixBuffer, 0, mixBuffer.length);
                         Thread.sleep(10);
                         continue;
                     }
-                    warmupFrames = 0;
+                    warmupSamples = 0;
                 }
 
                 for (PeerRing ring : peerQueues.values()) {
@@ -528,6 +543,9 @@ public class AudioEngine {
      * Switch audio output between earpiece and loudspeaker.
      */
     public void setSpeakerphoneOn(boolean on) {
+        // Remembered even before a track exists: startPlayback applies the stored choice, so
+        // a route picked while connecting is not silently dropped.
+        speakerPreferred = on;
         try {
             Context ctx = VoiceForegroundService.getAppContext();
             if (ctx == null) return;
@@ -537,32 +555,55 @@ public class AudioEngine {
 
             am.setMode(AudioManager.MODE_IN_COMMUNICATION);
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && player != null) {
-                android.media.AudioDeviceInfo targetDevice = null;
-                android.media.AudioDeviceInfo[] outputDevices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
-
-                for (android.media.AudioDeviceInfo dev : outputDevices) {
-                    if (on && dev.getType() == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
-                        targetDevice = dev;
-                        break;
-                    }
-                    if (!on && dev.getType() == android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
-                        targetDevice = dev;
-                        break;
-                    }
-                }
-
-                if (targetDevice != null) {
-                    boolean ok = player.setPreferredDevice(targetDevice);
-                    Log.d(TAG, "setPreferredDevice type=" + targetDevice.getType() + " result=" + ok);
-                }
-            }
+            applyOutputRouting(am);
 
             Log.d(TAG, "Speakerphone " + (on ? "ON (loudspeaker)" : "OFF (earpiece)"));
         } catch (Exception e) {
             if (errorListener != null) {
                 errorListener.onError("SetSpeakerphone failed: " + e.getMessage());
             }
+        }
+    }
+
+    /**
+     * Which route {@link #startPlayback()} aims a new AudioTrack at: the loudspeaker until the
+     * host asks for the earpiece. Queryable without a track, because a host that picks a route
+     * while connecting has to be able to see the choice it made.
+     */
+    public boolean preferSpeaker() {
+        return speakerPreferred == null || speakerPreferred;
+    }
+
+    /**
+     * Aim the live AudioTrack at the loudspeaker or the earpiece. MODE_IN_COMMUNICATION routes
+     * to the earpiece unless the app says otherwise, which is why a call sounds dead on a phone
+     * lying on a table; the loudspeaker is therefore the default and the host can override it.
+     */
+    private void applyOutputRouting(AudioManager am) {
+        boolean speaker = preferSpeaker();
+
+        // setPreferredDevice only exists from API 23 and only on a built track. The Java
+        // AudioManager.setSpeakerphoneOn() is deliberately not used: it recreates the
+        // AudioTrack, which drops this preference and the buffered audio with it.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || player == null) return;
+
+        android.media.AudioDeviceInfo targetDevice = null;
+        for (android.media.AudioDeviceInfo dev : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            if (speaker && dev.getType() == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                targetDevice = dev;
+                break;
+            }
+            if (!speaker && dev.getType() == android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+                targetDevice = dev;
+                break;
+            }
+        }
+
+        if (targetDevice != null) {
+            boolean ok = player.setPreferredDevice(targetDevice);
+            Log.d(TAG, "setPreferredDevice type=" + targetDevice.getType() + " result=" + ok);
+        } else {
+            Log.d(TAG, "No output device found for speaker=" + speaker);
         }
     }
 

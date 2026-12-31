@@ -13,7 +13,7 @@ public class VoiceConfig {
     /** Unique identifier for this peer / user. */
     public String peerId = "";
 
-    /** Use WSS (TLS) instead of WS. Auto-detected when null. */
+    /** Use WSS (TLS) instead of WS. When null: WSS, except for localhost, *.local and bare IPv4/IPv6 addresses. */
     public Boolean useTls = null;
 
     /** Audio sample rate in Hz (default 48000). */

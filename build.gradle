@@ -26,6 +26,10 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
+
     publishing {
         singleVariant('release') {
             withSourcesJar()
@@ -42,6 +46,9 @@ dependencies {
     // concealment on every API level instead of only Android 10+.
     implementation 'io.github.jaredmdobson:concentus:1.0.2'
     testImplementation 'junit:junit:4.13.2'
+    // android.jar only has stubs of org.json; local tests need a working one.
+    testImplementation 'org.json:json:20240303'
+    testImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
 }
 
 afterEvaluate {
@@ -59,8 +66,8 @@ afterEvaluate {
                     url = 'https://cloudfort.ir'
                     licenses {
                         license {
-                            name = 'Apache License 2.0'
-                            url = 'https://www.apache.org/licenses/LICENSE-2.0'
+                            name = 'MIT License'
+                            url = 'https://opensource.org/licenses/MIT'
                         }
                     }
                     developers {

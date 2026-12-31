@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.UUID;
 
@@ -43,19 +44,58 @@ public class VoiceClient {
     private static final int SPEAKING_THRESHOLD_CHECK_MS = 80;
     private static final double SPEAKING_RMS_THRESHOLD = 0.012;
     private static final int PEER_RING_CAPACITY = 96000; // ~2s at 48 kHz
+    private static final long PING_INTERVAL_MS = 20_000;
     private static final long LATENCY_PROBE_FIRST_MS = 1500;
     private static final long LATENCY_PROBE_INTERVAL_MS = 5000;
 
     private final VoiceConfig config;
     private final AudioEngine audio;
-    private final List<VoiceEventListener> listeners = new ArrayList<>();
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final List<VoiceEventListener> listeners = new CopyOnWriteArrayList<>();
+    private final CallbackThread mainHandler;
+
+    /** Where listeners are called and reconnects are timed: the main looper in an app. */
+    interface CallbackThread {
+        void post(Runnable task);
+
+        void postDelayed(Runnable task, long delayMs);
+
+        void removeCallbacks(Runnable task);
+    }
+
+    private static final class MainThread implements CallbackThread {
+        private final Handler handler = new Handler(Looper.getMainLooper());
+
+        @Override
+        public void post(Runnable task) {
+            handler.post(task);
+        }
+
+        @Override
+        public void postDelayed(Runnable task, long delayMs) {
+            handler.postDelayed(task, delayMs);
+        }
+
+        @Override
+        public void removeCallbacks(Runnable task) {
+            handler.removeCallbacks(task);
+        }
+    }
+
+    private final Runnable reconnectTask = this::openSocket;
+
+    /**
+     * Counts connections. A callback carrying an older number belongs to a socket
+     * that was already given up on and must not touch the current one.
+     */
+    private volatile int connectionId;
+    /** False once the app disconnected or the relay refused the key: do not retry. */
+    private volatile boolean mayReconnect;
 
     private OkHttpClient httpClient;
-    private WebSocket webSocket;
-    private VoiceClientState state = VoiceClientState.DISCONNECTED;
-    private String currentRoom;
-    private boolean micEnabled;
+    private volatile WebSocket webSocket;
+    private volatile VoiceClientState state = VoiceClientState.DISCONNECTED;
+    private volatile String currentRoom;
+    private volatile boolean micEnabled;
     private boolean speakerEnabled;
     private int reconnectAttempts;
     private String prevRoom;
@@ -128,6 +168,11 @@ public class VoiceClient {
     }
 
     public VoiceClient(@NonNull VoiceConfig config, @NonNull AudioEngine audio) {
+        this(config, audio, new MainThread());
+    }
+
+    VoiceClient(@NonNull VoiceConfig config, @NonNull AudioEngine audio, @NonNull CallbackThread callbacks) {
+        this.mainHandler = callbacks;
         this.config = config;
         this.audio = audio;
 
@@ -203,7 +248,13 @@ public class VoiceClient {
     }
 
     public boolean isConnected() {
-        return state.ordinal() >= VoiceClientState.CONNECTED.ordinal();
+        return isLive();
+    }
+
+    /** RECONNECTING comes after IN_ROOM in the enum but has no usable connection. */
+    private boolean isLive() {
+        VoiceClientState now = state;
+        return now == VoiceClientState.CONNECTED || now == VoiceClientState.IN_ROOM;
     }
 
     public boolean isInRoom() {
@@ -227,9 +278,21 @@ public class VoiceClient {
     }
 
     public void connect() {
-        if (state.ordinal() >= VoiceClientState.CONNECTED.ordinal()) return;
+        if (isLive() || state == VoiceClientState.CONNECTING) return;
 
-        setState(VoiceClientState.CONNECTING);
+        // Called while a reconnect is waiting, this simply runs it now.
+        mainHandler.removeCallbacks(reconnectTask);
+        if (state != VoiceClientState.RECONNECTING) reconnectAttempts = 0;
+        mayReconnect = true;
+        openSocket();
+    }
+
+    private synchronized void openSocket() {
+        if (!mayReconnect || isLive()) return;
+        final int id = ++connectionId;
+
+        // A retry stays RECONNECTING until it succeeds or the attempts run out.
+        if (state != VoiceClientState.RECONNECTING) setState(VoiceClientState.CONNECTING);
 
         if (channel == null && config.useProtocolV2) attachChannel();
 
@@ -250,6 +313,8 @@ public class VoiceClient {
 
         httpClient = new OkHttpClient.Builder()
             .readTimeout(0, TimeUnit.MILLISECONDS)
+            // Without pings a connection lost to a network change looks open for minutes.
+            .pingInterval(PING_INTERVAL_MS, TimeUnit.MILLISECONDS)
             .build();
 
         Request request = new Request.Builder()
@@ -259,6 +324,12 @@ public class VoiceClient {
         webSocket = httpClient.newWebSocket(request, new WebSocketListener() {
             @Override
             public void onOpen(@NonNull WebSocket ws, @NonNull Response response) {
+                if (id != connectionId) {
+                    ws.cancel();
+                    return;
+                }
+                // The field is assigned after newWebSocket returns, which can be later than this.
+                webSocket = ws;
                 setState(VoiceClientState.CONNECTED);
                 reconnectAttempts = 0;
                 notifyConnected();
@@ -281,46 +352,61 @@ public class VoiceClient {
 
             @Override
             public void onMessage(@NonNull WebSocket ws, @NonNull String text) {
+                if (id != connectionId) return;
                 handleTextMessage(text);
             }
 
             @Override
             public void onMessage(@NonNull WebSocket ws, @NonNull okio.ByteString bytes) {
+                if (id != connectionId) return;
                 handleBinaryMessage(bytes.toByteArray());
             }
 
             @Override
             public void onClosing(@NonNull WebSocket ws, int code, @NonNull String reason) {
+                if (id != connectionId) return;
                 handleClose(code, reason);
+                // OkHttp only reports onClosed once both sides closed, so a close that
+                // the relay starts has to be acted on here.
+                handleDisconnect(id);
             }
 
             @Override
             public void onClosed(@NonNull WebSocket ws, int code, @NonNull String reason) {
-                handleDisconnect();
+                handleDisconnect(id);
             }
 
             @Override
             public void onFailure(@NonNull WebSocket ws, @NonNull Throwable t, Response response) {
+                if (id != connectionId) return;
+                if (response != null && (response.code() == 401 || response.code() == 403)) {
+                    mayReconnect = false;
+                    notifyAuthFailed("Authentication failed (HTTP " + response.code() + ")");
+                }
                 raiseError(new Exception("WebSocket failure: " + t.getMessage()));
-                handleDisconnect();
+                handleDisconnect(id);
             }
         });
     }
 
     public void disconnect() {
-        config.autoReconnect = false;
+        mayReconnect = false;
+        mainHandler.removeCallbacks(reconnectTask);
+        prevRoom = null;
+        prevMicEnabled = false;
         cleanup();
         setState(VoiceClientState.DISCONNECTED);
         notifyDisconnected();
     }
 
     public void joinRoom(String roomId) {
-        if (state.ordinal() < VoiceClientState.CONNECTED.ordinal()) {
+        if (!isLive()) {
             throw new IllegalStateException("Not connected");
         }
 
         if (currentRoom != null) {
-            leaveRoom();
+            // The join itself moves this peer on the relay, so no separate leave is sent.
+            exitRoom(false);
         }
 
         audio.startPlayback();
@@ -383,7 +469,13 @@ public class VoiceClient {
     }
 
     public void leaveRoom() {
+        exitRoom(true);
+    }
+
+    private void exitRoom(boolean tellRelay) {
         if (currentRoom == null) return;
+        // Otherwise the relay keeps the seat and goes on sending the room's audio.
+        if (tellRelay) sendText("{\"type\":\"leave\"}");
 
         stopMic();
         if (speakingTimer != null) {
@@ -407,6 +499,7 @@ public class VoiceClient {
         if (channel != null) {
             channel.clearPeers();
             channel.deactivate();
+            channel.setRoom("");
         }
 
         audio.clearPeers();
@@ -685,7 +778,8 @@ public class VoiceClient {
     }
 
     public void dispose() {
-        config.autoReconnect = false;
+        mayReconnect = false;
+        mainHandler.removeCallbacks(reconnectTask);
         cleanup();
 
         if (channel != null) {
@@ -695,7 +789,31 @@ public class VoiceClient {
         audio.setAudioCapturedListener(null);
     }
 
+    /**
+     * The relay refused a join (room full, room limit of the plan). The client is
+     * already "in" that room locally, so undo it instead of leaving the app in a
+     * silent room. Returns false for every other message.
+     */
+    private boolean handleJoinRefused(String text) {
+        if (!text.contains("\"error\"")) return false;
+        try {
+            JSONObject msg = new JSONObject(text);
+            if (!"error".equals(msg.optString("type")) || !"join".equals(msg.optString("request"))) return false;
+            String room = msg.optString("room");
+            if (room.equals(currentRoom)) {
+                // The peer may still hold its previous seat on the relay; give that up too.
+                exitRoom(true);
+            }
+            raiseError(new Exception("Could not join room '" + room + "': " + msg.optString("error", "refused")));
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private void handleTextMessage(String text) {
+        if (handleJoinRefused(text)) return;
+
         // The v2 channel owns its own control messages (udp_token, hello_ack,
         // pong, error); anything else is the app's business.
         if (channel != null && channel.onControlText(text)) return;
@@ -816,33 +934,44 @@ public class VoiceClient {
     private void handleClose(int code, String description) {
         if (code == 1008 || code == 4001) {
             notifyAuthFailed(description != null ? description : "Authentication failed");
-            config.autoReconnect = false;
+            mayReconnect = false;
         }
     }
 
-    private void handleDisconnect() {
-        boolean wasConnected = state.ordinal() >= VoiceClientState.CONNECTED.ordinal();
+    private synchronized void handleDisconnect(int id) {
+        if (id != connectionId) return;
+        boolean wasLive = isLive();
+        boolean wasRetrying = state == VoiceClientState.RECONNECTING;
 
-        prevRoom = currentRoom;
-        prevMicEnabled = micEnabled;
+        // A failed attempt has no room of its own: keep the one to go back to.
+        if (currentRoom != null) {
+            prevRoom = currentRoom;
+            prevMicEnabled = micEnabled;
+        }
 
         cleanup();
 
-        if (!wasConnected) return;
+        if (wasLive) {
+            setState(VoiceClientState.DISCONNECTED);
+            notifyDisconnected();
+        }
 
-        setState(VoiceClientState.DISCONNECTED);
-        notifyDisconnected();
-
-        if (config.autoReconnect && reconnectAttempts < config.maxReconnectAttempts) {
+        if ((wasLive || wasRetrying) && mayReconnect && config.autoReconnect && reconnectAttempts < config.maxReconnectAttempts) {
             reconnectAttempts++;
             setState(VoiceClientState.RECONNECTING);
             notifyReconnecting(reconnectAttempts);
 
-            mainHandler.postDelayed(this::connect, config.reconnectDelayMs);
+            mainHandler.postDelayed(reconnectTask, config.reconnectDelayMs);
+            return;
         }
+
+        prevRoom = null;
+        prevMicEnabled = false;
+        setState(VoiceClientState.DISCONNECTED);
     }
 
     private void cleanup() {
+        connectionId++; // callbacks of the socket being closed no longer count
         stopMic();
         if (speakingTimer != null) {
             speakingTimer.cancel();
@@ -859,6 +988,7 @@ public class VoiceClient {
             channel.clearPeers();
             channel.deactivate();
             channel.setRoom("");
+            channel.forgetToken();
         }
         peerPositions.clear();
         degradedReason = null;
@@ -900,7 +1030,23 @@ public class VoiceClient {
         if (config.useTls != null) {
             return config.useTls ? "wss" : "ws";
         }
-        return "ws";
+        return defaultsToTls(config.server) ? "wss" : "ws";
+    }
+
+    /**
+     * TLS unless the relay is local or a bare IP address, which cannot have a public
+     * certificate. The API key travels in the URL, so a named host must not default
+     * to plain text.
+     */
+    static boolean defaultsToTls(String server) {
+        String host = server == null ? "" : server.trim().toLowerCase(java.util.Locale.ROOT);
+        int slash = host.indexOf('/');
+        if (slash >= 0) host = host.substring(0, slash);
+        if (host.startsWith("[")) return false; // IPv6 literal
+        int colon = host.indexOf(':');
+        if (colon >= 0) host = host.substring(0, colon);
+        return !(host.isEmpty() || host.equals("localhost") || host.endsWith(".local")
+            || host.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}"));
     }
 
     private void setState(VoiceClientState newState) {

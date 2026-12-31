@@ -208,7 +208,7 @@ Add the dependency in your app's `build.gradle`:
 ```gradle
 // app/build.gradle
 dependencies {
-    implementation 'ir.cloudfort:callum-voice:0.0.3'
+    implementation 'ir.cloudfort:callum-voice:0.1.1'
 }
 ```
 

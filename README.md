@@ -660,7 +660,7 @@ public class VoiceActivity extends AppCompatActivity {
 | `server` | `String` | — | Server address (e.g., `callem.cloudfort.ir`) |
 | `apiKey` | `String` | — | API key (`vc_live_...`) |
 | `peerId` | `String` | — | Unique peer identifier |
-| `useTls` | `Boolean` | `null` | Use WSS (`null` = auto-detect) |
+| `useTls` | `Boolean` | `null` | `null` = WSS, except for `localhost`, `*.local` and bare IP addresses; set `false` for a plain relay behind a domain name |
 | `sampleRate` | `int` | `48000` | Audio sample rate (Hz) |
 | `autoReconnect` | `boolean` | `true` | Auto reconnect on disconnect |
 | `maxReconnectAttempts` | `int` | `5` | Maximum reconnect attempts |

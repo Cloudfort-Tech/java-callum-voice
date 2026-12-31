@@ -64,8 +64,15 @@ final class VoiceChannelV2 {
     private final Object sendLock = new Object();
 
     private OpusCodec.Encoder encoder;
-    private UdpDataChannel udp;
-    private volatile boolean udpBinding;
+    private volatile UdpDataChannel udp;
+    /**
+     * Counts data-plane attempts. A handshake that finishes after its room was left
+     * carries an old number and is closed instead of becoming the current plane.
+     */
+    private int udpEpoch;
+    /** The epoch whose handshake is still running, or 0. */
+    private int udpBindingEpoch;
+    private final Object udpLock = new Object();
     /**
      * The transport mode this room is running under, snapshotted on join. Changing
      * {@link VoiceConfig#transportMode} mid-room must not yank the plane out from
@@ -76,10 +83,10 @@ final class VoiceChannelV2 {
     /** UDP is mandatory and refused the WebSocket carry: report that once, not per frame. */
     private volatile boolean udpCarryRefusedReported;
     private long sendSeq;
-    private String room = "";
+    private volatile String room = "";
     private String roomCodec = CallumProtocol.CODEC_OPUS;
     private boolean roomUsesOpus;
-    private String udpToken;
+    private volatile String udpToken;
     private String udpHost;
     private int udpPort;
     private long pingSentNs;
@@ -297,6 +304,9 @@ final class VoiceChannelV2 {
             // JSONObject cannot fail on these value types.
         }
         control.sendText(hello.toString());
+        // The token usually arrives while the client is still in the lobby, so the
+        // join is what brings the data plane up. The relay waits for the join.
+        bindUdp();
     }
 
     private void bindUdp() {
@@ -327,8 +337,15 @@ final class VoiceChannelV2 {
         // stored: tearing down a socket that already authenticated would drop audio for a
         // round-trip that is already live, and a second bind while one is in flight would
         // race the first.
-        if (udp != null || udpBinding) return;
-        udpBinding = true;
+        final int epoch;
+        synchronized (udpLock) {
+            if (hasUdp() || udpBindingEpoch == udpEpoch && udpEpoch != 0) return;
+            closeUdp(); // a plane that failed earlier in this room
+            epoch = udpEpoch;
+            udpBindingEpoch = epoch;
+        }
+        final String targetRoom = room;
+        final String targetToken = udpToken;
 
         final UdpDataChannel channel;
         try {
@@ -339,12 +356,12 @@ final class VoiceChannelV2 {
             } else {
                 listener.onDegraded("udp socket unavailable: " + e.getMessage());
             }
-            udpBinding = false;
+            endBinding(epoch);
             return;
         }
         if (channel == null) {
             // The mode forbids a UDP socket: nothing was bound, nothing is retried.
-            udpBinding = false;
+            endBinding(epoch);
             return;
         }
 
@@ -372,6 +389,18 @@ final class VoiceChannelV2 {
 
             @Override
             public void onFailed(String reason) {
+                boolean wasCarrying;
+                synchronized (udpLock) {
+                    if (epoch != udpEpoch) return; // that room was left already
+                    wasCarrying = udp == channel;
+                    if (wasCarrying) udp = null;
+                }
+                if (wasCarrying) {
+                    // Close off the receive thread this may be running on, then ask for one
+                    // fresh attempt. If that fails too, the next renewed token tries again.
+                    channel.close();
+                    control.sendText("{\"type\":\"udp_token_refresh\"}");
+                }
                 // AUTO degrades to the WebSocket and says so; UDP is mandatory, so
                 // the same failure is raised as an error instead of a quiet fallback.
                 if (isUdpRequired()) {
@@ -387,21 +416,33 @@ final class VoiceChannelV2 {
             @Override
             public void run() {
                 try {
-                    boolean ok = channel.bind(targetHost, targetPort, udpToken, room, config.peerId,
+                    boolean ok = channel.bind(targetHost, targetPort, targetToken, targetRoom, config.peerId,
                         codecName(), config.opusFrameMilliseconds, config.enableSpatialAudio,
                         Math.max(1, config.udpHandshakeTimeoutSeconds) * 1000L);
-                    if (ok) {
-                        udp = channel;
-                    } else {
-                        channel.close();
+                    boolean current;
+                    synchronized (udpLock) {
+                        current = ok && epoch == udpEpoch && channel.isBound();
+                        if (current) udp = channel;
                     }
+                    if (!current) channel.close();
                 } finally {
-                    udpBinding = false;
+                    endBinding(epoch);
                 }
             }
         }, "CallumUdp-Bind");
         binder.setDaemon(true);
         binder.start();
+    }
+
+    private void endBinding(int epoch) {
+        synchronized (udpLock) {
+            if (udpBindingEpoch == epoch) udpBindingEpoch = 0;
+        }
+    }
+
+    /** The token belongs to one connection; the next one brings its own. */
+    void forgetToken() {
+        udpToken = null;
     }
 
     // ── Binary frames ───────────────────────────────────────────────
@@ -613,8 +654,12 @@ final class VoiceChannelV2 {
     }
 
     private void closeUdp() {
-        UdpDataChannel existing = udp;
-        udp = null;
+        UdpDataChannel existing;
+        synchronized (udpLock) {
+            udpEpoch++;
+            existing = udp;
+            udp = null;
+        }
         if (existing != null) existing.close();
     }
 

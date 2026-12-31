@@ -37,6 +37,10 @@ public final class UdpDataChannel implements AutoCloseable {
      */
     static final int MAX_DATAGRAM_BYTES = CallumProtocol.MAX_PACKET_BYTES;
     static final long KEEPALIVE_INTERVAL_MS = 10_000;
+    /** The handshake is a single datagram, so it is repeated until it is answered. */
+    static final long HANDSHAKE_RESEND_MS = 700;
+    /** Every ping is answered; this long without any datagram means the path is gone. */
+    static final long SILENCE_LIMIT_MS = 25_000;
 
     public interface Listener {
         /** Audio payload for a peer, sequence header already removed. */
@@ -58,11 +62,13 @@ public final class UdpDataChannel implements AutoCloseable {
     private final DatagramSocket socket;
     private final byte[] receiveBuf = new byte[MAX_DATAGRAM_BYTES];
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean failed = new AtomicBoolean(false);
     private final CountDownLatch handshakeLatch = new CountDownLatch(1);
 
     private volatile boolean bound;
     private volatile long rttNanos;
     private volatile boolean acknowledged;
+    private volatile long lastReceivedNs;
 
     private Listener listener;
     private InetAddress host;
@@ -143,6 +149,7 @@ public final class UdpDataChannel implements AutoCloseable {
             return false;
         }
 
+        final byte[] handshake;
         running.set(true);
         receiveThread = new Thread(this::receiveLoop, "CallumUdp-Rx");
         receiveThread.setDaemon(true);
@@ -159,21 +166,27 @@ public final class UdpDataChannel implements AutoCloseable {
             hs.put("spatial", spatial);
             hs.put("client_ts_ns", System.currentTimeMillis() * 1_000_000L);
 
-            send(CallumProtocol.encodeHandshake(this.room, peer, hs.toString()));
+            handshake = CallumProtocol.encodeHandshake(this.room, peer, hs.toString());
         } catch (Exception e) {
-            fail("udp handshake send failed: " + e.getMessage());
+            fail("udp handshake failed: " + e.getMessage());
             return false;
         }
 
         try {
-            handshakeLatch.await(timeoutMs, TimeUnit.MILLISECONDS);
+            long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+            long leftMs = timeoutMs;
+            while (leftMs > 0) {
+                send(handshake);
+                if (handshakeLatch.await(Math.min(leftMs, HANDSHAKE_RESEND_MS), TimeUnit.MILLISECONDS)) break;
+                leftMs = (deadline - System.nanoTime()) / 1_000_000L;
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
 
         if (!acknowledged) {
             bound = false;
-            fail("udp handshake timed out");
+            if (!failed.get()) fail("udp handshake timed out");
             return false;
         }
 
@@ -199,6 +212,7 @@ public final class UdpDataChannel implements AutoCloseable {
                 socket.receive(packet);
                 CallumPacket pkt = CallumProtocol.tryDecode(receiveBuf, 0, packet.getLength());
                 packet.setLength(receiveBuf.length);
+                lastReceivedNs = System.nanoTime();
                 if (pkt != null) handle(pkt);
             }
         } catch (java.io.IOException e) {
@@ -269,6 +283,10 @@ public final class UdpDataChannel implements AutoCloseable {
             while (running.get() && bound) {
                 TimeUnit.MILLISECONDS.sleep(KEEPALIVE_INTERVAL_MS);
                 if (!running.get() || !bound) return;
+                if (System.nanoTime() - lastReceivedNs > SILENCE_LIMIT_MS * 1_000_000L) {
+                    fail("udp went silent");
+                    return;
+                }
                 sendPing();
             }
         } catch (InterruptedException e) {
@@ -313,8 +331,10 @@ public final class UdpDataChannel implements AutoCloseable {
 
     private void fail(String reason) {
         bound = false;
+        // One failure is one report: after a send error the receive loop fails as well.
+        boolean first = failed.compareAndSet(false, true);
         handshakeLatch.countDown();
-        if (listener != null) listener.onFailed(reason);
+        if (first && listener != null) listener.onFailed(reason);
     }
 
     /**
